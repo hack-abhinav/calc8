@@ -19,6 +19,8 @@
     python3 tests/integration.py main            all demos on the main circuit
     python3 tests/integration.py main --hold 390 the same, each key held 390 cycles (a slow
                                                  click): a held key must still count once
+    python3 tests/integration.py --micro         everything, with the CPU running on the
+                                                 microprogrammed control unit (MCONTROL)
 
 A mismatch is reported with the first differing cycle and columns. It is a bug to fix in
 the circuit or the model, never a reason to relax the comparison.
@@ -43,6 +45,7 @@ JAR = os.environ.get("LOGISIM_JAR",
 CIRC = os.environ.get("CALC8_CIRC", os.path.join(ROOT, "calc8.circ"))
 OUT = os.path.join(ROOT, "build", "integ")
 HOLD = 20   # cycles a keypad Button stays pressed on main (--hold)
+MICRO = 0   # 1: the CPU uses the microprogrammed control unit (--micro)
 PROBES =(["CPU/PC", "CPU/IR"] + [f"REGFILE/R{i}" for i in range(8)] +
           ["CPU/" + n for n in sim.TRACE_COLUMNS[10:]])
 assert len(PROBES) == len(sim.TRACE_COLUMNS)
@@ -153,11 +156,13 @@ def run_case(case):
             if rom[:len(image)] != image or any(rom[len(image):]):
                 return name, False, 0, "main's built-in ROM differs from the assembled program", 0
         presses = ",".join(f"{c}:KEY_{k:X}" for c, k in sorted(sched.items()))
-        args = ["run", CIRC, "main", "-set", f"POLL={0 if build == 'int' else 1}", *load,
+        args = ["run", CIRC, "main", "-set", f"POLL={0 if build == 'int' else 1}",
+                "-set", f"MICRO={MICRO}", *load,
                 "-press", presses, "-hold", str(HOLD), "-n", str(cycles),
                 "-p", ",".join(PROBES + DISPLAYS)]
     else:
-        args = ["run", CIRC, "TESTBENCH", "-l", rom_path, "PROG", "-l", key_path,
+        args = ["run", CIRC, "TESTBENCH", "-set", f"UCODE={MICRO}", "-l", rom_path, "PROG",
+                "-l", key_path,
                 "KEYS", "-n", str(cycles), "-p", ",".join(PROBES)]
     rc, out, err = harness(args)
     with open(os.path.join(OUT, tag + ".trace"), "w") as f:
@@ -213,7 +218,10 @@ def run_case(case):
 
 
 def main(argv):
-    global HOLD
+    global HOLD, MICRO
+    if "--micro" in argv:
+        MICRO = 1
+        argv = [a for a in argv if a != "--micro"]
     if "--hold" in argv:
         i = argv.index("--hold")
         HOLD = int(argv[i + 1])
@@ -240,6 +248,7 @@ def main(argv):
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {name:22s} {dt:5.1f}s  {msg}")
     held = f", keys held {HOLD} cycles on main" if HOLD != 20 else ""
+    held += ", microprogrammed control" if MICRO else ""
     print(f"INTEGRATION: {len(sel) - failed}/{len(sel)} traces identical to the model, "
           f"{total_cycles} cycles compared{held}, {time.time() - t0:.0f}s")
     return 1 if failed else 0

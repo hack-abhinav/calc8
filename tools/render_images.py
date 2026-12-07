@@ -15,7 +15,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import gen_circ  # noqa: E402
 
-SUBCIRCUITS = ["CPU", "CONTROL", "ALU", "REGFILE", "IOPORTS", "CLA4", "CLA8", "ADD16", "BOOTH8",
+SUBCIRCUITS = ["CPU", "CONTROL", "MCONTROL", "ALU", "REGFILE", "IOPORTS", "CLA4", "CLA8", "ADD16", "BOOTH8",
                "BREC", "PPROW", "CMP4", "CMP8", "SEG7DEC", "SPCOUNTER", "KEYLATCH", "KEYPAD",
                "TESTBENCH"]
 DEMOS = [  # (file, POLL, keys)

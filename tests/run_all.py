@@ -13,6 +13,7 @@ Steps:
      the model on every cycle for every demo, including the displays and lamps on main
   5. the main-circuit demos again with every key held 390 cycles (a slow click), to show
      that a held key is read once
+  6. step 4 again with the CPU on the microprogrammed control unit (MCONTROL)
 """
 import os
 import re
@@ -81,6 +82,13 @@ def main(argv):
     m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
     results.append(("Long key presses (390 cycles)", rc == 0,
                     f"{m.group(1)}/{m.group(2)} main traces identical, {m.group(3)} cycles "
+                    f"compared ({dt:.0f}s)" if m else "no summary"))
+
+    rc, out, dt = step("integration with the microprogrammed control unit",
+                       [sys.executable, "tests/integration.py", "--micro"])
+    m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
+    results.append(("Microprogrammed control", rc == 0,
+                    f"{m.group(1)}/{m.group(2)} traces identical, {m.group(3)} cycles "
                     f"compared ({dt:.0f}s)" if m else "no summary"))
 
     print("\n" + "=" * 78 + "\nSUMMARY")

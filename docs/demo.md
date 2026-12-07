@@ -97,6 +97,8 @@ While doing this, point at the `interrupts enabled` and `WAIT` lamps. After each
   * the IE lamp goes off.
 * **Gate-level blocks.** Double-click `CLA4`, `BOOTH8`, `CMP4`, `SEG7DEC` or `SPCOUNTER` in the circuit list (Design tab) to show the gates.
 
+* **Microprogrammed control.** The `MICRO` pin (under POLL) selects the control unit: 0 = hardwired (`CONTROL`), 1 = microprogrammed (`MCONTROL`, a control ROM). Poke it with the hand while the calculator runs: nothing changes, because both units give the same control signals. Then do a demo, for example `1 2 x 9 =`, with MICRO = 1. Double-click `MCONTROL` in the circuit list to show the control-store ROM and the mapping logic.
+
 ## 6. If something goes wrong
 
 | Problem | Fix |

@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import asm  # noqa: E402
+import control_ref  # noqa: E402
 import qm  # noqa: E402
 from circlib import (BUILD, JAR, Circuit, GenError, Geometry, project_xml,  # noqa: E402
                      rom_contents, run_harness)
@@ -357,6 +358,13 @@ def ALU(cla8, booth8, cmp8):
     return c
 
 
+CTRL_LINES = [("RW", 1), ("WSEL", 3), ("RSA", 3), ("RSB", 3), ("WB", 3), ("FW", 1),
+              ("MW", 1), ("MADDR", 2), ("MDATA", 2), ("SPEN", 1), ("SPPUSH", 1),
+              ("PCSEL", 2), ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1),
+              ("CLRSLEEP", 1), ("SETHALT", 1), ("INOP", 1), ("OUTW", 1)]
+CTRL_WIDTH = sum(w for _, w in CTRL_LINES)     # 31 bits
+
+
 def CONTROL():
     """Hardwired control unit: opcode decoder + sub-op decoders + gates."""
     c = Circuit("CONTROL")
@@ -364,10 +372,7 @@ def CONTROL():
     c.inp("FZ")
     c.inp("FC")
     c.inp("FG")
-    for name, w in [("RW", 1), ("WSEL", 3), ("RSA", 3), ("RSB", 3), ("WB", 3), ("FW", 1),
-                    ("MW", 1), ("MADDR", 2), ("MDATA", 2), ("SPEN", 1), ("SPPUSH", 1),
-                    ("PCSEL", 2), ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1),
-                    ("CLRSLEEP", 1), ("SETHALT", 1), ("INOP", 1), ("OUTW", 1)]:
+    for name, w in CTRL_LINES:
         net = {"CLRSLEEP": "E7", "INOP": "F0", "OUTW": "F1"}.get(name)
         c.out(name, w, net=net)
     # IR fields: d = IR[10:8], a = IR[6:4], b = IR[2:0], opcode = IR[15:12], n1 = IR[7:4]
@@ -417,6 +422,49 @@ def CONTROL():
     return c
 
 
+def MCONTROL():
+    """Microprogrammed control unit: mapping logic -> control store ROM (512 x 24) ->
+    microword fields. Outside the ROM: register-field routing and the branch-condition test
+    (see tools/control_ref.py for the microword format; its contents are generated there)."""
+    c = Circuit("MCONTROL")
+    c.inp("IR", 16)
+    c.inp("FZ")
+    c.inp("FC")
+    c.inp("FG")
+    for name, w in CTRL_LINES:
+        c.out(name, w)
+    c.split("IR", [("RSB", 3), (None, 1), ("FA", 3), (None, 1), ("FD", 3), (None, 5)], col=0)
+    c.split("IR", [("IR0", 1), (None, 3), ("N1", 4), ("HI4", 4), ("OPC", 4)], col=0)
+    # mapping: address = opcode, SUB (IR[7:4] for opcode F, else IR[11:8]), IR[0]
+    c.split("OPC", [("O0", 1), ("O1", 1), ("O2", 1), ("O3", 1)], col=1)
+    c.gate("AND", ["O0", "O1", "O2", "O3"], "ISF", col=2)
+    c.add("Multiplexer", {"in0": "HI4", "in1": "N1", "sel": "ISF", "out": "SUB"}, col=3,
+          select=1, width=4, label="MAPMUX")
+    c.split("UADDR", [("IR0", 1), ("SUB", 4), ("OPC", 4)], col=4)
+    c.add("ROM", {"A": "UADDR", "D": "UWORD"}, col=5, addrWidth=control_ref.UADDR_BITS,
+          dataWidth=control_ref.UWIDTH, label="CSTORE",
+          contents=rom_contents(control_ref.microcode(), control_ref.UADDR_BITS,
+                                control_ref.UWIDTH))
+    names = {"PCSEL": "PCSF"}
+    c.split("UWORD", [(names.get(k, k), w) for k, w in control_ref.UFIELDS], col=6)
+    # register-field routing
+    c.add("Multiplexer", {"in0": "FD", "in1": "FA", "sel": "WSELA", "out": "WSEL"}, col=7,
+          select=1, width=3, label="WSELMUX")
+    c.add("Multiplexer", {"in0": "FA", "in1": "FD", "sel": "RSAD", "out": "RSA"}, col=7,
+          select=1, width=3, label="RSAMUX")
+    # conditional branch: PCSEL bit 0 |= BR AND condition(d)
+    nfz = c.inv("FZ", col=6)
+    nfc = c.inv("FC", col=6)
+    c.add("Multiplexer", {"in0": "FZ", "in1": nfz, "in2": "FC", "in3": nfc, "in4": "FG",
+                          "in5": 0, "in6": 0, "in7": 0, "sel": "FD", "out": "COND"},
+          col=7, select=3, width=1, label="UCONDMUX")
+    c.split("PCSF", [("PCSF0", 1), ("PCS1", 1)], col=7)
+    c.gate("AND", ["BR", "COND"], "BRT", col=8)
+    c.gate("OR", ["PCSF0", "BRT"], "PCS0", col=9)
+    c.merge("PCSEL", ["PCS0", "PCS1"], col=10)
+    return c
+
+
 def IOPORTS():
     c = Circuit("IOPORTS")
     c.inp("D", 8)
@@ -440,6 +488,7 @@ def CPU(b):
     c.inp("ROMD", 16)
     c.inp("KEY", 4)
     c.inp("KSTB")
+    c.inp("UCODE")
     c.out("PC", 8)
     for i in range(7):
         c.out(f"P{i}", 8)
@@ -467,12 +516,15 @@ def CPU(b):
     c.split("IR", [("FUNC", 2), (None, 14)], col=7)
     c.split("IR", [("PSEL", 3), (None, 13)], col=7)
     # ---- control
-    c.sub(b["CONTROL"], {"IR": "IR", "FZ": "FZ", "FC": "FC", "FG": "FG", "RW": "RW",
-                         "WSEL": "WSEL", "RSA": "RSA", "RSB": "RSB", "WB": "WB", "FW": "FW",
-                         "MW": "MW", "MADDR": "MADDR", "MDATA": "MDATA", "SPEN": "SPEN",
-                         "SPPUSH": "SPPUSH", "PCSEL": "PCSEL", "SETIE": "SETIE",
-                         "CLRIE": "CLRIE", "SETSLEEP": "SETSLEEP", "CLRSLEEP": "CLRSLEEP",
-                         "SETHALT": "SETHALT", "INOP": "INOP", "OUTW": "OUTW"}, col=8)
+    # ---- control: hardwired (CONTROL) or microprogrammed (MCONTROL), chosen by UCODE.
+    # Both produce the same 31 control lines; they are packed into a word and multiplexed.
+    for unit, sfx in (("CONTROL", "_H"), ("MCONTROL", "_M")):
+        c.sub(b[unit], {"IR": "IR", "FZ": "FZ", "FC": "FC", "FG": "FG",
+                        **{k: k + sfx for k, _ in CTRL_LINES}}, col=8)
+        c.split("CW" + sfx, [(k + sfx, w) for k, w in CTRL_LINES], col=9)
+    c.add("Multiplexer", {"in0": "CW_H", "in1": "CW_M", "sel": "UCODE", "out": "CW"}, col=10,
+          select=1, width=CTRL_WIDTH, label="CTRLSEL")
+    c.split("CW", CTRL_LINES, col=11)
     # ---- datapath
     c.sub(b["REGFILE"], {"WD": "WBV", "WS": "WSEL", "WE": "RW", "RAS": "RSA", "RBS": "RSB",
                          "CLK": "NCLK", "RA": "RA", "RB": "RB"}, col=9)
@@ -590,12 +642,15 @@ def MAIN(b, roms):
     c.text(280, 400, "priority encoder", font="SansSerif plain 12")
     # ---- clock, mode pin, CPU
     c.add("Clock", {"out": "CLK"}, pos=(560, 150), label="SYSCLK")
-    c.inp("POLL", 1, pos=(560, 210))
-    c.text(560, 245, "POLL: 0 = interrupt program, 1 = polling program",
-           font="SansSerif plain 12")
-    c.text(560, 262, "(set its Reset value attribute, then Reset Simulation)",
-           font="SansSerif plain 12")
+    c.inp("POLL", 1, pos=(510, 225))
+    c.inp("MICRO", 1, pos=(510, 270))
+    for k, line in enumerate(["POLL: 0 = interrupt program, 1 = polling program",
+                              "(set its Reset value, then Simulate > Reset Simulation)",
+                              "MICRO: 0 = hardwired control, 1 = microprogrammed",
+                              "(control ROM; it may be poked while running)"]):
+        c.text(590, 305 + 17 * k, line, font="SansSerif plain 12")
     c.sub(b["CPU"], {"CLK": "CLK", "ROMD": "ROMD", "KEY": "KEY", "KSTB": "KSTB", "PC": "PC",
+                     "UCODE": "MICRO",
                      **{f"P{i}": f"P{i}" for i in range(7)}, "BUSY": "BUSY",
                      "HALTED": "HALTED", "SLEEP": "SLEEP", "IE": "IE"}, pos=(900, 150))
     c.text(835, 125, "CPU", font=bold(16))
@@ -663,8 +718,9 @@ def TESTBENCH(b):
     c.add("Bit Extender", {"in": "PC", "out": "ROMA"}, col=3, in_width=8, out_width=10,
           type="zero")
     c.add("ROM", {"A": "ROMA", "D": "ROMD"}, col=4, addrWidth=10, dataWidth=16, label="PROG")
+    c.inp("UCODE", 1, col=4)
     c.sub(b["CPU"], {"CLK": "CLK", "ROMD": "ROMD", "KEY": "KEY", "KSTB": "KSTB", "PC": "PC",
-                     "HALTED": "HALTED"}, col=5)
+                     "UCODE": "UCODE", "HALTED": "HALTED"}, col=5)
     c.out("halt", 1, net="HALTED")
     return c
 
@@ -702,6 +758,7 @@ def build_all():
     b["REGFILE"] = REGFILE()
     b["ALU"] = ALU(b["CLA8"], b["BOOTH8"], b["CMP8"])
     b["CONTROL"] = CONTROL()
+    b["MCONTROL"] = MCONTROL()
     b["IOPORTS"] = IOPORTS()
     b["CPU"] = CPU(b)
     b["KEYPAD"] = KEYPAD()
@@ -714,7 +771,7 @@ def build_all():
     return b, digits
 
 
-ORDER = ["main", "CPU", "CONTROL", "REGFILE", "ALU", "CLA8", "CLA4", "ADD16", "BOOTH8", "BREC",
+ORDER = ["main", "CPU", "CONTROL", "MCONTROL", "REGFILE", "ALU", "CLA8", "CLA4", "ADD16", "BOOTH8", "BREC",
          "PPROW", "CMP8", "CMP4", "SEG7DEC", "SPCOUNTER", "KEYLATCH", "IOPORTS", "KEYPAD",
          "TESTBENCH", "TB_SP"]
 

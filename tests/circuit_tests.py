@@ -197,6 +197,24 @@ def vec_control():
     return "CONTROL", header, rows
 
 
+def vec_mcontrol():
+    """The microprogrammed unit must give exactly the hardwired reference's control lines:
+    every instruction word, all 8 flag values for branches, and for every other word a flag
+    value that changes with the word (flags must not leak into non-branch control lines)."""
+    rows = []
+    header = ["IR", "FZ", "FC", "FG"] + control_ref.SIGNALS
+    for ir in range(65536):
+        if ir >> 12 == 0xD:
+            flagsets = [(z, c, g) for z in (0, 1) for c in (0, 1) for g in (0, 1)]
+        else:
+            f = (ir * 5 + (ir >> 8)) & 7
+            flagsets = [(f & 1, f >> 1 & 1, f >> 2 & 1)]
+        for fz, fc, fg in flagsets:
+            s = control_ref.control(ir, fz, fc, fg)
+            rows.append([h(ir), b1(fz), b1(fc), b1(fg)] + [h(s[k]) for k in control_ref.SIGNALS])
+    return "MCONTROL", header, rows
+
+
 def vec_keypad():
     rows = []
     for k in range(16):
@@ -212,7 +230,7 @@ def vec_keypad():
 
 
 BLOCKS = [vec_cla4, vec_cla8, vec_add16, vec_cmp4, vec_cmp8, vec_seg7, vec_brec, vec_pprow,
-          vec_booth8, vec_alu, vec_control, vec_keypad]
+          vec_booth8, vec_alu, vec_control, vec_mcontrol, vec_keypad]
 
 
 def run_blocks(only=None):

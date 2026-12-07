@@ -6,7 +6,7 @@ Course project for CS234AI, Applied Digital Logic Design and Computer Organizati
 
 ![main circuit after 1 2 x 9 =](docs/img/main_12x9.png)
 
-* **CPU:** 8-bit Harvard. ROM 1024 × 16, RAM 256 × 8, registers R0–R7, flags Z/C/G, two-phase clock, hardwired control, stack with an up/down-counter SP, key interrupt, WAIT, and a 16-bit BUSY counter.
+* **CPU:** 8-bit Harvard. ROM 1024 × 16, RAM 256 × 8, registers R0–R7, flags Z/C/G, two-phase clock, hardwired control plus a microprogrammed control unit (control ROM) chosen by a switch, stack with an up/down-counter SP, key interrupt, WAIT, and a 16-bit BUSY counter.
 * **Gate-level blocks:** carry-look-ahead adder (two CLA4 groups with group P/G), radix-4 Booth multiplier, cascaded magnitude comparator, K-map-minimised BCD → 7-segment decoder, SP counter from D flip-flops, and a key-ready latch.
 * **Calculator:** + − × ÷ (with remainder), compare mode (`<` `=` `>` lamps), overflow (E) and minus lamps, and clear. Interrupt-driven and polling builds can be compared with the BUSY counter.
 
@@ -56,7 +56,7 @@ tools/
   gen_circ.py              circuit generator: one function per subcircuit
   circlib.py               netlist -> Logisim XML writer, geometry and static checks
   qm.py                    Quine-McCluskey minimiser (7-segment decoder, comparator K-maps)
-  control_ref.py           reference model of the control unit (control-signal table)
+  control_ref.py           reference model of the control unit, and the microcode of MCONTROL
   report_tables.py         prints every computed table in the report
   harness/LogiHarness.java headless Logisim driver: lint, test vectors, clocked runs, PNG export
 tests/
@@ -83,16 +83,17 @@ python3 tools/sim.py rom/calc_int.txt --keys "1 2 * 9 =" --trace  # one line per
 ## Run the tests
 
 ```bash
-python3 tests/run_all.py            # assemble the ROMs, then every test (about 2–3 minutes)
+python3 tests/run_all.py            # assemble the ROMs, then every test (about 4 minutes)
 python3 tests/run_all.py --regen    # also regenerate calc8.circ first
 ```
 
 The suite covers:
 
-* 39 Python unit tests.
-* Block tests: 378 324 test vectors on 12 subcircuits (exhaustive where cheap), the SP counter sequence, and a cross-check with Logisim's own test-vector runner.
+* 41 Python unit tests.
+* Block tests: 472 532 test vectors on 13 subcircuits (exhaustive where cheap), the SP counter sequence, and a cross-check with Logisim's own test-vector runner.
 * 94 integration runs: the CPU (`TESTBENCH`) and the whole `main` circuit, with keypad buttons pressed. Their traces must equal `sim.py` on every cycle, and the displays and lamps must show the right values. That is 225 066 cycles compared.
 * The 46 `main` runs again with every key held for 390 cycles, like a slow click: a held key must count once.
+* All 94 integration runs again with the CPU on the microprogrammed control unit.
 
 Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). The acceptance demos were also clicked by hand in the Logisim-evolution 5.1.0 GUI (report §9.5).
 
@@ -105,6 +106,7 @@ python3 tests/integration.py                   # all traces
 python3 tests/integration.py int:mul_12x9      # one demo on the CPU test bench
 python3 tests/integration.py main              # every demo on the main circuit
 python3 tests/integration.py main --hold 390   # the same, each key held 390 cycles
+python3 tests/integration.py --micro           # all traces on the microprogrammed control unit
 ```
 
 ## Regenerate the circuit
@@ -121,4 +123,4 @@ This writes `calc8.circ` from the netlists in `tools/gen_circ.py` and embeds the
 
 ## Not done
 
-The optional microprogrammed control unit was not built. See `docs/report.md` §12 for the other limitations.
+Everything in the spec is built, including the optional microprogrammed control unit. See `docs/report.md` §12 for the limitations.

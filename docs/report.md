@@ -32,9 +32,10 @@ Build a working calculator in which **all arithmetic and key handling are done b
 
 | Deliverable | Where | Notes |
 |---|---|---|
-| The circuit | `calc8.circ` | 20 circuits. `main` is the calculator; `TESTBENCH` and `TB_SP` are for the headless tests |
-| CPU | `CPU` subcircuit | 8-bit, Harvard, 8 registers, flags Z/C/G, two-phase clock, hardwired control, interrupts, WAIT, stack |
+| The circuit | `calc8.circ` | 21 circuits. `main` is the calculator; `TESTBENCH` and `TB_SP` are for the headless tests |
+| CPU | `CPU` subcircuit | 8-bit, Harvard, 8 registers, flags Z/C/G, two-phase clock, hardwired control and a microprogrammed control unit chosen by a switch, interrupts, WAIT, stack |
 | Gate-level blocks | `CLA4 CLA8 ADD16 BOOTH8 BREC PPROW CMP4 CMP8 SEG7DEC SPCOUNTER KEYLATCH` | Gates and flip-flops only |
+| Microprogrammed control (optional stretch goal) | `MCONTROL` subcircuit, microcode from `tools/control_ref.py` | control ROM 512 × 24; the `MICRO` pin on `main` selects it (§5.4) |
 | Assembler | `tools/asm.py` | labels, `.org .equ .db .dw .include`, expressions, listing |
 | Reference model | `tools/sim.py` | cycle-accurate golden model, same trace format as the circuit |
 | Circuit generator | `tools/gen_circ.py`, `tools/circlib.py` | writes `calc8.circ` from Python netlists |
@@ -242,6 +243,58 @@ Control-signal table, every opcode × every control line. It is printed by `tool
 | HALT | . | - | - | a | . | . | - | - | . | . | PC+1 | . | . | . | . | 1 | . | . |
 
 Encodings: WB 0 = ALU, 1 = imm8, 2 = RAM, 3 = key code, 4 = key-ready status. MADDR 0 = imm8, 1 = SP, 2 = SP+1. MDATA 0 = Rs, 1 = PC+1, 2 = PC. PCSEL 0 = PC+1, 1 = imm8, 2 = RAM.
+
+### 5.4 Microprogrammed control unit (`MCONTROL`, optional stretch goal)
+
+`MCONTROL` produces the same 31 control lines as `CONTROL`, but from a **control store** (a ROM) instead of decoders and gates. The CPU contains both units. A 31-bit 2:1 multiplexer (`CTRLSEL`) passes one unit's control word to the datapath, chosen by the CPU input `UCODE`, which is wired to the **`MICRO`** pin on `main`: 0 = hardwired, 1 = microprogrammed. The two units give identical signals for every instruction word and flag value, so `MICRO` may even be poked while a program runs.
+
+![MCONTROL](img/MCONTROL.png)
+
+Because every CALC-8 instruction takes one clock cycle, each instruction is **one microinstruction**. There is no micro-program counter: the mapping logic turns the instruction straight into a control-store address (a "dispatch" ROM).
+
+* **Mapping (9-bit address):** bits 8–5 = opcode IR[15:12]; bits 4–1 = SUB, which is IR[7:4] for opcode F (IN/OUT/STAT/WAIT/HALT) and IR[11:8] otherwise (`MAPMUX`, selected by a 4-input AND that detects opcode F); bit 0 = IR[0] (WAIT vs HALT).
+* **Control store `CSTORE`:** ROM 512 × 24. Only 21 different microwords occur.
+* **Outside the ROM** (it holds no register numbers or flags):
+  * register-field routing: `WSEL = d` or `a` (microword bit WSELA, used by POP) and `RSA = a` or `d` (bit RSAD, used by ST and OUT); `RSB = b` always;
+  * the branch test: `PCSEL0 = PCSEL0(field) + BR · COND`, where `COND` is the same 8:1 condition multiplexer as in §5.3 (Z, Z', C, C', G, 0, 0, 0 by IR[10:8]).
+
+Microword format, bit 0 first: RW, WSELA, RSAD, WB(3), FW, MW, MADDR(2), MDATA(2), SPEN, SPPUSH, PCSEL(2), BR, SETIE, CLRIE, SETSLEEP, CLRSLEEP, SETHALT, INOP, OUTW (24 bits).
+
+The microcode is not typed by hand. `tools/control_ref.py` derives every microword from the reference control-signal function of §5.3 and checks, for all 65 536 instruction words × 8 flag values, that mapping + microword + routing gives exactly the reference signals (`tests/test_control.py`). The ROM contents in `calc8.circ` are generated from it. The microcode (`python3 tools/control_ref.py micro`; addresses and words in hex, other instructions of a group share the word):
+
+| Instruction | address | microword | RW | WSELA | RSAD | WB | FW | MW | MADDR | MDATA | SPEN | SPPUSH | PCSEL | BR | SETIE | CLRIE | SETSLEEP | CLRSLEEP | SETHALT | INOP | OUTW |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| NOP | 000 | 000000 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| LDI | 020 | 000009 | 1 | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| LD | 040 | 000011 | 1 | . | . | 2 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| ST | 060 | 000084 | . | . | 1 | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| ADD | 080 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| SUB | 0a0 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| AND | 0c0 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| OR | 0e0 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| XOR | 100 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| NOT/SHL/SHR/MOV | 120 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| MUL | 140 | 000041 | 1 | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| CMP | 160 | 000040 | . | . | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| JMP | 180 | 004000 | . | . | . | . | . | . | . | . | . | . | 1 | . | . | . | . | . | . | . | . |
+| Bcc (BEQ) | 1a0 | 010000 | . | . | . | . | . | . | . | . | . | . | . | 1 | . | . | . | . | . | . | . |
+| CALL | 1c0 | 007580 | . | . | . | . | . | 1 | 1 | 1 | 1 | 1 | 1 | . | . | . | . | . | . | . | . |
+| RET | 1c2 | 009200 | . | . | . | . | . | . | 2 | . | 1 | . | 2 | . | . | . | . | . | . | . | . |
+| RETI | 1c4 | 029200 | . | . | . | . | . | . | 2 | . | 1 | . | 2 | . | 1 | . | . | . | . | . | . |
+| PUSH | 1c6 | 003180 | . | . | . | . | . | 1 | 1 | . | 1 | 1 | . | . | . | . | . | . | . | . | . |
+| POP | 1c8 | 001213 | 1 | 1 | . | 2 | . | . | 2 | . | 1 | . | . | . | . | . | . | . | . | . | . |
+| EI | 1ca | 020000 | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | . | . | . | . | . |
+| DI | 1cc | 040000 | . | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | . | . | . | . |
+| INT (internal) | 1ce | 147980 | . | . | . | . | . | 1 | 1 | 2 | 1 | 1 | 1 | . | . | 1 | . | 1 | . | . | . |
+| IN | 1e0 | 400019 | 1 | . | . | 3 | . | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . |
+| OUT | 1e2 | 800004 | . | . | 1 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | 1 |
+| STAT | 1e4 | 000021 | 1 | . | . | 4 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| WAIT | 1fe | 0a0000 | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | 1 | . | . | . | . |
+| HALT | 1ff | 200000 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | . |
+
+How it was tested: `MCONTROL` alone against the hardwired reference on 94 208 vectors (§9.2). One flipped microcode bit makes that test fail (128 vectors). The whole CPU was then run on it for all 94 integration traces, which must again equal `sim.py` on every cycle. Corrupting every ADD microword makes the `main` overflow demo fail with `MICRO` = 1 and still pass with `MICRO` = 0, which shows the switch really selects the unit.
+
+Hardwired vs microprogrammed, in this design: the hardwired unit uses 3 decoders, 3 multiplexers and 20 gates and is fastest; the microprogrammed unit replaces most of that with a 12 288-bit ROM. Changing an instruction's behaviour then means changing a ROM word, not rewiring gates.
 
 ## 6. Gate-level blocks
 
@@ -661,26 +714,28 @@ Each layer was checked on its own before the next was built on it:
 8. **The checks themselves were checked.** A deliberately broken copy of the circuit (the LESS and GREATER lamp labels swapped) must fail, and it does, at the first cycle where the `<` lamp should light.
 9. **Long key presses.** A person's click holds a Button down for many clock cycles. The 46 `main` runs are repeated with every key held for 390 cycles (keys are 400 cycles apart), and every trace must still equal the model. It does, so a held key is read once: the key-ready flip-flop is set by the rising edge of the key strobe, not by its level.
 10. **By hand in the Logisim GUI** (§9.5): the demos were clicked with the mouse in Logisim-evolution itself.
+11. **Microprogrammed control.** `MCONTROL` is block-tested like `CONTROL`, and all 94 integration traces are run again with the CPU on `MCONTROL` (§5.4).
 
 ### 9.2 Test summary
 
-From `python3 tests/run_all.py --regen` (excerpt of the log):
+From `python3 tests/run_all.py --regen` (excerpt of the log; the comments in brackets were added):
 
 ```
 lint problems: 0
-Ran 39 tests in 0.162s
+Ran 41 tests in 1.856s
 OK
-CLA4: 512 vectors, 0 failed                (exhaustive)
-CLA8: 131072 vectors, 0 failed             (exhaustive: A, B, SUB)
-ADD16: 4007 vectors, 0 failed              (edge cases + random)
-CMP4: 1024 vectors, 0 failed               (exhaustive incl. cascade inputs)
-CMP8: 65536 vectors, 0 failed              (exhaustive)
-SEG7DEC: 256 vectors, 0 failed             (exhaustive)
-BREC: 8 vectors, 0 failed                  (exhaustive)
-PPROW: 1536 vectors, 0 failed              (exhaustive)
-BOOTH8: 65536 vectors, 0 failed            (exhaustive)
-ALU: 14611 vectors, 0 failed               (769 operand pairs x every operation)
-CONTROL: 94208 vectors, 0 failed           (all 65536 instruction words; branches x all flag values)
+CLA4: 512 vectors, 0 failed                [exhaustive]
+CLA8: 131072 vectors, 0 failed             [exhaustive: A, B, SUB]
+ADD16: 4007 vectors, 0 failed              [edge cases + random]
+CMP4: 1024 vectors, 0 failed               [exhaustive incl. cascade inputs]
+CMP8: 65536 vectors, 0 failed              [exhaustive]
+SEG7DEC: 256 vectors, 0 failed             [exhaustive]
+BREC: 8 vectors, 0 failed                  [exhaustive]
+PPROW: 1536 vectors, 0 failed              [exhaustive]
+BOOTH8: 65536 vectors, 0 failed            [exhaustive]
+ALU: 14611 vectors, 0 failed               [769 operand pairs x every operation]
+CONTROL: 94208 vectors, 0 failed           [all 65536 instruction words; branches x all flag values]
+MCONTROL: 94208 vectors, 0 failed          [the same vectors on the microprogrammed unit]
 KEYPAD: 18 vectors, 0 failed
 TB_SP: 250 cycles, 0 mismatches
 official -w SEG7DEC: exit 0; Passed: 256, Failed: 0
@@ -688,16 +743,18 @@ official -w CMP4: exit 0; Passed: 1024, Failed: 0
 official -w BREC: exit 0; Passed: 8, Failed: 0
 official -w CLA4: exit 0; Passed: 512, Failed: 0
 CIRCUIT BLOCK TESTS: PASS
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 49s
-INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 25s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 54s
+INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 27s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, microprogrammed control, 53s
 
 SUMMARY
   PASS  ROM images (rom/*.txt)         3 programs assembled
   PASS  calc8.circ generated + lint    lint problems: 0
-  PASS  Python unit tests              39 tests, OK (0s)
-  PASS  Circuit block tests            12 subcircuits, 378324 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (72s)
-  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (49s)
-  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (25s)
+  PASS  Python unit tests              41 tests, OK (2s)
+  PASS  Circuit block tests            13 subcircuits, 472532 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (75s)
+  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (54s)
+  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (27s)
+  PASS  Microprogrammed control        94/94 traces identical, 225066 cycles compared (53s)
 ALL TESTS PASS
 ```
 
@@ -785,6 +842,7 @@ Load Image… read the file without asking for its format. The extra cases of §
 | IV | Assembler | `tools/asm.py` | §7.1 |
 | V | Fetch/execute, control signals | two-phase clock, fetch logic | §5.1 |
 | V | Hardwired control | `CONTROL` | §5.3 (full control-signal table) |
+| V | Microprogrammed control | `MCONTROL` (control ROM 512 × 24, mapping logic, `MICRO` switch) | §5.4 (microword format, microcode) |
 | V | ROM/RAM | program ROMs 1024×16, data RAM 256×8 | §5.2 |
 | V | Interrupts vs programmed I/O | key interrupt, INT word, WAIT, RETI; polling build; BUSY counter | §4, §5.1, §7.4, §8 |
 
@@ -807,7 +865,7 @@ All of these are implemented identically in `sim.py`, `asm.py`, `control_ref.py`
 
 ## 12. Limitations and what is not done
 
-* **Microprogrammed control unit (optional stretch goal): not built.** Only the hardwired control unit exists.
+* **Microprogrammed unit is one microinstruction per instruction.** The CPU is single-cycle, so `MCONTROL` has no micro-program counter or multi-step microroutines (§5.4).
 * **GUI checked on one computer.** The acceptance demos were clicked by hand in Logisim-evolution 5.1.0 on macOS (§9.5). Other Logisim versions and operating systems were not tried. The extra cases of §9.3 were checked only in the headless runs of `main`.
 * **Calculator range.** Operands are 0–255 and there is no sign entry: a negative result is shown as its magnitude with the minus lamp. A result cannot be used as the next operand (no chaining). There is no decimal point.
 * **One-key buffer.** The key latch holds one key. A key pressed while the CPU is still busy is not lost: it waits in the latch, and is read as soon as the CPU asks for the next key. But if two keys are pressed before the CPU reads the first of them, only the second is kept. The longest key action takes 266 clock cycles, about 0.5 s at a 1 kHz tick rate (one clock cycle = two ticks), so this needs very fast clicking.
@@ -821,4 +879,5 @@ The requirements are Python 3 (standard library only), Logisim-evolution 5.1 (`/
 python3 tests/run_all.py --regen        # regenerate calc8.circ, assemble the ROMs, run every test
 python3 tools/report_tables.py all      # every computed table in this report
 python3 tools/qm.py                     # K-maps and minimised equations
+python3 tools/control_ref.py micro      # the microcode of MCONTROL (§5.4)
 ```

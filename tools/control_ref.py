@@ -4,7 +4,8 @@
 This is the control-signal table of the report written as code; tests compare the CONTROL
 subcircuit against it for every 16-bit instruction word.
 
-    python3 tools/control_ref.py      prints the control-signal table (one row per instruction)
+    python3 tools/control_ref.py        prints the control-signal table (one row per instruction)
+    python3 tools/control_ref.py micro  prints the microcode of the microprogrammed unit
 """
 SIGNALS = ["RW", "WSEL", "RSA", "RSB", "WB", "FW", "MW", "MADDR", "MDATA", "SPEN", "SPPUSH",
            "PCSEL", "SETIE", "CLRIE", "SETSLEEP", "CLRSLEEP", "SETHALT", "INOP", "OUTW"]
@@ -72,6 +73,84 @@ def control(ir, fz=0, fc=0, fg=0):
     return s
 
 
+# ---------------------------------------------------------------- microprogrammed version
+# The CPU is single-cycle, so each instruction is one microinstruction: the control store
+# (MCONTROL's ROM, 512 x 24) is addressed by a mapping of the instruction word, and the
+# microword fields drive the control lines. Three small pieces of logic stay outside the ROM:
+# the register-field routing (WSEL = d or a, RSA = a or d), and the branch-condition test,
+# enabled by the microword's BR bit (PCSEL bit 0 |= BR AND condition).
+#
+# Address (9 bits): [8:5] opcode, [4:1] SUB = IR[7:4] for opcode F, else IR[11:8], [0] IR[0].
+UFIELDS = [("RW", 1), ("WSELA", 1), ("RSAD", 1), ("WB", 3), ("FW", 1), ("MW", 1),
+           ("MADDR", 2), ("MDATA", 2), ("SPEN", 1), ("SPPUSH", 1), ("PCSEL", 2), ("BR", 1),
+           ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1), ("CLRSLEEP", 1), ("SETHALT", 1),
+           ("INOP", 1), ("OUTW", 1)]
+UWIDTH = sum(w for _, w in UFIELDS)       # 24 bits
+UADDR_BITS = 9
+
+
+def uaddr(ir):
+    """Control-store address of an instruction word (what MCONTROL's mapping logic forms)."""
+    op = ir >> 12
+    sub = (ir >> 4) & 0xF if op == 0xF else (ir >> 8) & 0xF
+    return (op << 5) | (sub << 1) | (ir & 1)
+
+
+def microword_fields(addr):
+    """Microword for one control-store address, derived from control(): a representative
+    instruction is built with distinct register fields, so the routing bits can be read off."""
+    op, sub, ir0 = addr >> 5, (addr >> 1) & 0xF, addr & 1
+    if op == 0xF:                       # SUB is IR[7:4]; pick a d field unlike a
+        a = sub & 7
+        d = 5 if a != 5 else 3
+        ir = (op << 12) | (d << 8) | (sub << 4) | ir0
+    else:                               # SUB is IR[11:8]; pick an a field unlike d
+        d = sub & 7
+        a = 6 if d != 6 else 5
+        ir = (op << 12) | (sub << 8) | (a << 4) | ir0
+    flagsets = [(z, c, g) for z in (0, 1) for c in (0, 1) for g in (0, 1)]
+    outs = [control(ir, *f) for f in flagsets]
+    base = control(ir, 0, 0, 0)
+    f = {k: base[k] for k, _ in UFIELDS if k in base}
+    f["BR"] = int(len({o["PCSEL"] for o in outs}) > 1)
+    if f["BR"]:
+        f["PCSEL"] = 0
+    # routing: WSEL is d or a, RSA is a or d (d != a in the representative word)
+    f["WSELA"] = int(base["WSEL"] == a)
+    f["RSAD"] = int(base["RSA"] == d)
+    return f
+
+
+def microword(addr):
+    f = microword_fields(addr)
+    w, pos = 0, 0
+    for k, n in UFIELDS:
+        w |= f[k] << pos
+        pos += n
+    return w
+
+
+def microcode():
+    return [microword(a) for a in range(1 << UADDR_BITS)]
+
+
+def micro_control(ir, fz=0, fc=0, fg=0, code=None):
+    """What MCONTROL computes: mapping -> control store -> fields + routing + branch test."""
+    w = (code or microcode())[uaddr(ir)]
+    f, pos = {}, 0
+    for k, n in UFIELDS:
+        f[k] = (w >> pos) & ((1 << n) - 1)
+        pos += n
+    d, a, b = (ir >> 8) & 7, (ir >> 4) & 7, ir & 7
+    cond = (fz, 1 - fz, fc, 1 - fc, fg, 0, 0, 0)[d]
+    s = {k: f[k] for k in SIGNALS if k in f}
+    s["WSEL"] = a if f["WSELA"] else d
+    s["RSA"] = d if f["RSAD"] else a
+    s["RSB"] = b
+    s["PCSEL"] = f["PCSEL"] | (f["BR"] & cond)
+    return s
+
+
 TABLE_ROWS = [
     ("NOP", 0x0000), ("LDI", 0x1000), ("LD", 0x2000), ("ST", 0x3000), ("ADD", 0x4000),
     ("SUB", 0x5000), ("AND", 0x6000), ("OR", 0x7000), ("XOR", 0x8000), ("NOT/SHL/SHR/MOV", 0x9000),
@@ -112,5 +191,22 @@ def table_markdown():
     return "\n".join(lines)
 
 
+def micro_table_markdown():
+    """One row per instruction: control-store address and microword, with its fields."""
+    shown = [k for k, _ in UFIELDS]
+    lines = ["| Instruction | address | microword | " + " | ".join(shown) + " |",
+             "|---|---|---|" + "---|" * len(shown)]
+    rows = [(n, ir) for n, ir in TABLE_ROWS if ir is not None]
+    rows.insert(13, ("Bcc (BEQ)", 0xD000))
+    code = microcode()
+    for name, ir in rows:
+        a = uaddr(ir)
+        f = microword_fields(a)
+        cells = [str(f[k]) if f[k] else "." for k in shown]
+        lines.append(f"| {name} | {a:03x} | {code[a]:06x} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
-    print(table_markdown())
+    import sys
+    print(micro_table_markdown() if sys.argv[1:] == ["micro"] else table_markdown())
