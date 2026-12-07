@@ -1,0 +1,793 @@
+# CALC-8: a calculator that runs on a CPU built in Logisim-evolution
+
+Project report for CS234AI, Applied Digital Logic Design and Computer Organization (2nd year CSE).
+
+![The main circuit after the keys 1 2 x 9 = were pressed: the result display shows 108, BUSY = 0x0196](img/main_12x9.png)
+
+*Figure 1. The `main` circuit after the keys `1 2 × 9 =` were clicked. Logisim's own renderer drew it from a headless run of the file. The keypad is on the left, the CPU and program ROMs are in the middle, and the displays and lamps are on the right.*
+
+## Contents
+
+1. [Aim](#1-aim)
+2. [What was built](#2-what-was-built)
+3. [Block diagram](#3-block-diagram)
+4. [Instruction set](#4-instruction-set)
+5. [CPU hardware](#5-cpu-hardware)
+6. [Gate-level blocks](#6-gate-level-blocks)
+7. [Software](#7-software)
+8. [Interrupts vs polling: measurement](#8-interrupts-vs-polling-measurement)
+9. [Verification and results](#9-verification-and-results)
+10. [Syllabus coverage](#10-syllabus-coverage)
+11. [Changes to the given ISA and spec](#11-changes-to-the-given-isa-and-spec)
+12. [Limitations and what is not done](#12-limitations-and-what-is-not-done)
+13. [Reproducing everything](#13-reproducing-everything)
+
+---
+
+## 1. Aim
+
+Build a working calculator in which **all arithmetic and key handling are done by a program running on an 8-bit CPU that is itself part of the circuit**. The CPU is built in Logisim-evolution. The parts taught in the course are built from gates and flip-flops: carry-look-ahead adder, Booth multiplier, magnitude comparator, K-map-minimised 7-segment decoder, and an up/down counter used as the stack pointer. The project then uses the calculator to compare interrupt-driven input with polled (programmed) I/O.
+
+## 2. What was built
+
+| Deliverable | Where | Notes |
+|---|---|---|
+| The circuit | `calc8.circ` | 20 circuits. `main` is the calculator; `TESTBENCH` and `TB_SP` are for the headless tests |
+| CPU | `CPU` subcircuit | 8-bit, Harvard, 8 registers, flags Z/C/G, two-phase clock, hardwired control, interrupts, WAIT, stack |
+| Gate-level blocks | `CLA4 CLA8 ADD16 BOOTH8 BREC PPROW CMP4 CMP8 SEG7DEC SPCOUNTER KEYLATCH` | Gates and flip-flops only |
+| Assembler | `tools/asm.py` | labels, `.org .equ .db .dw .include`, expressions, listing |
+| Reference model | `tools/sim.py` | cycle-accurate golden model, same trace format as the circuit |
+| Circuit generator | `tools/gen_circ.py`, `tools/circlib.py` | writes `calc8.circ` from Python netlists |
+| Programs | `programs/calc_int.asm`, `calc_poll.asm` (both include `calc_core.asm`), `calc_phase1.asm`, `phase1_test.asm`, `phase2_test.asm` | interrupt build, polling build, Phase 1 calculator, instruction tests |
+| ROM images | `rom/calc_int.txt`, `rom/calc_poll.txt`, `rom/calc_phase1.txt` | Logisim `v2.0 raw` |
+| Tests | `tests/` | unit tests, block tests, integration traces, one-command runner `tests/run_all.py` |
+| Documents | `docs/report.md` (this), `docs/demo.md`, `docs/viva.md`, `README.md` | |
+
+Program sizes: interrupt build 181 words (code up to 0xF6, including the handler at 0xF0), polling build 170 words, Phase 1 calculator 120 words. All fit easily in the 256 addresses the 8-bit PC can reach.
+
+## 3. Block diagram
+
+```mermaid
+flowchart LR
+  subgraph MAIN["main circuit"]
+    KEYS["16 Buttons"] --> KP["KEYPAD<br/>priority encoder 16→4"]
+    KP -- "KEY[3:0], KSTB" --> CPU
+    CLK["Clock SYSCLK"] --> CPU
+    POLLPIN["POLL pin"] --> PSEL["PROGSEL mux"]
+    ROMI["ROM_INT 1024×16<br/>interrupt program"] --> PSEL
+    ROMP["ROM_POLL 1024×16<br/>polling program"] --> PSEL
+    PSEL -- "ROMD[15:0]" --> CPU
+    CPU -- "PC[7:0]" --> EXT["Bit Extender 8→10"] --> ROMI & ROMP
+    CPU -- "P0 P1 P2" --> RES["3 × SEG7DEC → result digits"]
+    CPU -- "P6 P3 P4" --> REM["3 × SEG7DEC → remainder digits"]
+    CPU -- "P5" --> ST["lamps − E < = >"]
+    CPU -- "BUSY, PC, IE, SLEEP, HALTED" --> MON["hex displays + lamps"]
+  end
+```
+
+```mermaid
+flowchart LR
+  subgraph CPUI["CPU subcircuit"]
+    ROMD["ROMD"] --> IRM["IR source:<br/>ROM word / NOP (stall) / INT word E7F0"]
+    IRM --> IR["IR register<br/>(CLK ↑ = fetch)"]
+    IR --> CTRL["CONTROL<br/>hardwired"]
+    FLAGS["FLAGS Z C G"] --> CTRL
+    CTRL --> RF["REGFILE 8 × 8"]
+    RF -- "RA, RB" --> ALU["ALU: CLA8, BOOTH8, CMP8,<br/>AND OR XOR NOT SHL SHR MOV"]
+    ALU --> FLAGS
+    ALU --> WB["write-back mux"]
+    IR -- "imm8" --> WB
+    RAM["DATARAM 256 × 8"] --> WB
+    KL["KEYLATCH<br/>key code + key-ready"] --> WB
+    WB --> RF
+    SP["SPCOUNTER<br/>up/down, D flip-flops"] --> AM["RAM address mux:<br/>imm8 / SP / SP+1"]
+    IR -- "imm8" --> AM
+    AM --> RAM
+    PC["PC register"] --> INC["+1"] --> PCM["next-PC mux:<br/>PC+1 / imm8 / RAM"]
+    IR -- "imm8" --> PCM
+    RAM --> PCM
+    PCM --> PC
+    RF -- "RA" --> IOP["IOPORTS<br/>7 output registers"]
+    FF["JK flip-flops IE, SLEEP, HALTED"] --> IRM
+    BUSY["BUSY counter 16-bit"]
+  end
+```
+
+Execute-phase state elements are clocked by `NCLK = NOT CLK` (§5.1). The subcircuits are drawn in `docs/img/` (for example [CPU](img/CPU.png), [CONTROL](img/CONTROL.png), [ALU](img/ALU.png), [CLA4](img/CLA4.png), [BOOTH8](img/BOOTH8.png), [CMP4](img/CMP4.png), [SEG7DEC](img/SEG7DEC.png), [SPCOUNTER](img/SPCOUNTER.png)). Nets are connected by named tunnels, so every signal on a drawing carries its name.
+
+## 4. Instruction set
+
+16-bit instruction words, destination first, register fields use the low 3 bits of a nibble. **Bold** rows are additions to the given ISA (see §11).
+
+| Word | Mnemonic | Operation | Flags written |
+|---|---|---|---|
+| `0000` | NOP | none | none |
+| `1 d i i` | LDI Rd, #imm8 | Rd ← imm8 | none |
+| `2 d a a` | LD Rd, [a8] | Rd ← RAM[a8] | none |
+| `3 s a a` | ST Rs, [a8] | RAM[a8] ← Rs | none |
+| `4 d a b` | ADD Rd, Ra, Rb | Rd ← Ra + Rb | Z, C = carry out, G = 0 |
+| `5 d a b` | SUB Rd, Ra, Rb | Rd ← Ra − Rb | Z, C = borrow (Ra < Rb), G = 0 |
+| `6 d a b` | AND Rd, Ra, Rb | Rd ← Ra AND Rb | Z, C = 0, G = 0 |
+| `7 d a b` | OR Rd, Ra, Rb | Rd ← Ra OR Rb | Z, C = 0, G = 0 |
+| `8 d a b` | XOR Rd, Ra, Rb | Rd ← Ra XOR Rb | Z, C = 0, G = 0 |
+| `9 d a 0` | NOT Rd, Ra | Rd ← NOT Ra | Z, C = 0, G = 0 |
+| `9 d a 1` | SHL Rd, Ra | Rd ← Ra << 1 | Z, C = Ra7 (bit shifted out), G = 0 |
+| `9 d a 2` | SHR Rd, Ra | Rd ← Ra >> 1 | Z, C = Ra0 (bit shifted out), G = 0 |
+| `9 d a 3` | MOV Rd, Ra | Rd ← Ra | Z, C = 0, G = 0 |
+| `A d a b` | MUL Rd, Ra, Rb | Rd ← low 8 bits of Ra × Rb (Booth unit) | Z, C = 1 if product > 255, G = 0 |
+| `B 0 a b` | CMP Ra, Rb | (comparator only) | Z = (Ra = Rb), C = (Ra < Rb), G = (Ra > Rb) |
+| `C 0 a a` | JMP a8 | PC ← a8 | none |
+| `D c a a` | BEQ / BNE / BLT / BGE / BGT a8 (c = 0..4) | if Z / not Z / C / not C / G: PC ← a8 | none |
+| `E 0 a a` | CALL a8 | RAM[SP] ← PC+1, SP ← SP−1, PC ← a8 | none |
+| `E 1 0 0` | RET | SP ← SP+1, PC ← RAM[SP] | none |
+| `E 2 0 0` | RETI | RET, and IE ← 1 | none |
+| `E 3 s 0` | PUSH Rs | RAM[SP] ← Rs, SP ← SP−1 | none |
+| `E 4 d 0` | POP Rd | SP ← SP+1, Rd ← RAM[SP] | none |
+| `E 5 0 0` | EI | IE ← 1 | none |
+| `E 6 0 0` | DI | IE ← 0 | none |
+| `E 7 F 0` | (INT, made by the hardware) | RAM[SP] ← PC, SP ← SP−1, PC ← F0, IE ← 0, SLEEP ← 0 | none |
+| `F d 0 0` | IN Rd | Rd ← key code, key-ready ← 0 | none |
+| `F s 1 p` | OUT p, Rs | port p ← Rs | none |
+| **`F d 2 0`** | **STAT Rd** | **Rd ← key-ready status in bit 0 (bits 7..1 = 0)** | none |
+| `F 0 F E` | WAIT | **IE ← 1** and SLEEP ← 1: stall until an interrupt (BUSY stops) | none |
+| `F 0 F F` | HALT | stop (HALTED ← 1) | none |
+
+**Addressing modes.** Register (ALU operands), immediate (`LDI`), direct/absolute (`LD`, `ST`, `JMP`, `CALL`, branches), register-indirect through SP (`PUSH`, `POP`, `CALL`, `RET`, the interrupt), and implied (`EI`, `DI`, `WAIT`, `HALT`). Branches are absolute (8-bit target), as in the given ISA.
+
+**Flags.** Every ALU opcode 4 to B writes all three flags. Z means "result is zero" (for CMP: "equal"). C means carry / borrow / bit shifted out / multiply overflow (for CMP: "less"). G is set only by CMP. This makes `BLT`/`BGE` (which test C) work after both `SUB` and `CMP`, and `BEQ` work after both.
+
+**Interrupts.** The key-ready latch requests an interrupt when `IE = 1`. At a fetch with `key-ready AND IE`, the IR is loaded with the internal word `E7F0` instead of `ROM[PC]`, and the PC is not advanced. Executing that word pushes the PC (the address of the instruction that was not executed), jumps to the handler at `0xF0`, and clears IE and SLEEP. The handler does `IN` (which clears key-ready), stores the key, and returns with `RETI`, which sets IE again.
+
+## 5. CPU hardware
+
+### 5.1 Clocking and the instruction cycle
+
+One instruction completes in each clock cycle. One Logisim clock drives two phases:
+
+| Edge | Elements clocked | What happens |
+|---|---|---|
+| `CLK` rising: **fetch** | `IRREG` (16-bit IR), `STALLFF` | IR ← INT word if `INTREQ` (and not halted), else NOP if stalled, else `ROM[PC]`. `STALLFF` records whether this cycle is a stall. |
+| `CLK` falling: **execute** | everything else, clocked by `NCLK = NOT CLK` rising: register file, FLAGS, PC, RAM, SP counter, IE/SLEEP/HALTED, output ports, BUSY counter | register/RAM/SP/PC writes |
+
+Because every execute-phase element is triggered by the same `NCLK` rising edge, they all see the same signal values: there is no race between, for example, the PC update and a RAM write that uses the PC.
+
+The PC is written once per cycle, at the execute edge, with `PC+1` (adder), `imm8` (JMP, taken branch, CALL, INT) or `RAM` (RET, RETI). The IR has already captured `ROM[PC]` at the rising edge, so this is equivalent to "PC ← PC+1 at fetch". The single write avoids two writers to the PC in one cycle (§11).
+
+Fetch logic (in the `CPU` subcircuit):
+
+```
+INTREQ  = KR · IE
+TAKEINT = INTREQ · HALTED'
+STALL   = HALTED + SLEEP · INTREQ'          (registered in STALLFF at the fetch edge)
+IRNEXT  = TAKEINT ? E7F0 : (STALL ? 0000 : ROMD)
+PC.EN   = BUSY.EN = NOT STALLFF
+```
+
+While the CPU is asleep in `WAIT` it executes NOPs: the PC and the BUSY counter stand still. A key press sets KR, so `INTREQ = 1` at the next fetch. That fetch loads the INT word, and its execution clears SLEEP.
+
+### 5.2 Datapath
+
+| Part | Built from | Function |
+|---|---|---|
+| `REGFILE` | 8 Logisim Registers (8-bit), 3→8 write decoder (enabled by RW), two 8:1 read multiplexers | R0..R7, two read ports (RA, RB), one write port |
+| `ALU` | CLA8, BOOTH8, CMP8 (gate level) + 8-bit AND/OR/XOR/NOT gates, shift wiring, result mux (by opcode), carry mux, NOR zero detect | all ALU ops and the Z/C/G flags |
+| `FLAGS` | 3-bit register, enabled by FW | Z, C, G |
+| PC | 8-bit register (enable = not stall), +1 adder, 4:1 next-PC mux | program counter |
+| `DATARAM` | Logisim RAM 256×8, asynchronous read, write on NCLK | data and stack |
+| RAM address / data muxes | 4:1 multiplexers | address = imm8 / SP / SP+1; data = Rs / PC+1 (CALL) / PC (INT) |
+| `SPCOUNTER` | 8 D flip-flops + gates (§6.5) | stack pointer, starts at 0xFF, grows down |
+| `KEYLATCH` | 4-bit register + D flip-flop + delay buffers (§6.6) | key code and key-ready |
+| write-back mux | 8:1 multiplexer | Rd ← ALU / imm8 / RAM / key code / key-ready status |
+| `IOPORTS` | 7 Registers (8-bit) + 3→8 decoder | output ports 0–6 (latched) |
+| IE, SLEEP, HALTED | J-K flip-flops | interrupt enable, WAIT state, halt |
+| BUSY counter | Logisim 16-bit Counter, enable = not stall | counts the cycles in which the CPU is not waiting |
+| Program ROM | on `main`: 2 × ROM 1024×16, address = PC zero-extended to 10 bits | interrupt and polling programs, selected by the POLL pin |
+
+Output ports. 0–2 are result hundreds/tens/ones, 3–4 remainder tens/ones, 5 the status lamps (bit0 minus, bit1 E, bit2 <, bit3 =, bit4 >), and 6 remainder hundreds (§11). A digit value with bit 7 set is blank (`0x80`).
+
+### 5.3 Hardwired control unit
+
+`CONTROL` has three decoders, three multiplexers and 20 gates:
+
+* `OPDEC`, a 4→16 decoder on the opcode IR[15:12], gives one line `Dk` per opcode.
+* `EDEC`, a 3→8 decoder on IR[10:8] enabled by `D14`, gives `E0`..`E7` = CALL, RET, RETI, PUSH, POP, EI, DI, INT.
+* `FDEC`, a 4→16 decoder on IR[7:4] enabled by `D15`, gives `F0` = IN, `F1` = OUT, `F2` = STAT, `F15` = WAIT/HALT (IR[0] selects between them).
+* `CONDMUX` is an 8:1 multiplexer that picks the branch condition (Z, Z', C, C', G, 0, 0, 0) by IR[10:8]. Two 2:1 multiplexers choose WSEL (IR[6:4] for POP) and RSA (IR[10:8] for ST and OUT).
+* The remaining gates are sums of these lines, for example `RW = D1 + D2 + (D4+…+D10) + E4 + F0 + F2`, `MW = D3 + E0 + E3 + E7`, `PCSEL0 = D12 + D13·COND + E0 + E7`.
+
+Control lines:
+
+* **RW**: register write. **WSEL**: destination register, d = IR[10:8], or IR[6:4] for POP.
+* **RSA**: read port A select, a = IR[6:4], or d for ST/OUT. RB is always b = IR[2:0].
+* **WB**: write-back source.
+* **FW**: flags write.
+* **MW**: RAM write. **MADDR**: RAM address. **MDATA**: RAM write data.
+* **SPEN, SPPUSH**: SP count enable and direction.
+* **PCSEL**: next-PC source.
+* **SETIE, CLRIE, SETSLEEP, CLRSLEEP, SETHALT**: J and K inputs of the state flip-flops.
+* **INOP**: IN executing; clears key-ready.
+* **OUTW**: output-port write.
+
+Control-signal table, every opcode × every control line. It is printed by `tools/control_ref.py`, the same model the `CONTROL` subcircuit was tested against for all 65 536 instruction words. "." = 0, "-" = don't care.
+
+| Instruction | RW | WB | WSEL | RSA | FW | MW | MADDR | MDATA | SPEN | SPPUSH | PCSEL | SETIE | CLRIE | SETSLEEP | CLRSLEEP | SETHALT | INOP | OUTW |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| NOP | . | - | - | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| LDI | 1 | imm8 | d | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| LD | 1 | RAM | d | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| ST | . | - | - | d | . | 1 | imm8 | Rs | . | . | PC+1 | . | . | . | . | . | . | . |
+| ADD | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| SUB | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| AND | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| OR | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| XOR | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| NOT/SHL/SHR/MOV | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| MUL | 1 | ALU | d | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| CMP | . | - | - | a | 1 | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| JMP | . | - | - | a | . | . | - | - | . | . | imm8 | . | . | . | . | . | . | . |
+| Bcc taken | . | - | - | a | . | . | - | - | . | . | imm8 | . | . | . | . | . | . | . |
+| Bcc not taken | . | - | - | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| CALL | . | - | - | a | . | 1 | SP | PC+1 | 1 | 1 | imm8 | . | . | . | . | . | . | . |
+| RET | . | - | - | a | . | . | SP+1 | - | 1 | . | RAM | . | . | . | . | . | . | . |
+| RETI | . | - | - | a | . | . | SP+1 | - | 1 | . | RAM | 1 | . | . | . | . | . | . |
+| PUSH | . | - | - | a | . | 1 | SP | Rs | 1 | 1 | PC+1 | . | . | . | . | . | . | . |
+| POP | 1 | RAM | a | a | . | . | SP+1 | - | 1 | . | PC+1 | . | . | . | . | . | . | . |
+| EI | . | - | - | a | . | . | - | - | . | . | PC+1 | 1 | . | . | . | . | . | . |
+| DI | . | - | - | a | . | . | - | - | . | . | PC+1 | . | 1 | . | . | . | . | . |
+| INT (internal) | . | - | - | a | . | 1 | SP | PC | 1 | 1 | imm8 | . | 1 | . | 1 | . | . | . |
+| IN | 1 | key | d | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | 1 | . |
+| OUT | . | - | - | d | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | 1 |
+| STAT | 1 | status | d | a | . | . | - | - | . | . | PC+1 | . | . | . | . | . | . | . |
+| WAIT | . | - | - | a | . | . | - | - | . | . | PC+1 | 1 | . | 1 | . | . | . | . |
+| HALT | . | - | - | a | . | . | - | - | . | . | PC+1 | . | . | . | . | 1 | . | . |
+
+Encodings: WB 0 = ALU, 1 = imm8, 2 = RAM, 3 = key code, 4 = key-ready status. MADDR 0 = imm8, 1 = SP, 2 = SP+1. MDATA 0 = Rs, 1 = PC+1, 2 = PC. PCSEL 0 = PC+1, 1 = imm8, 2 = RAM.
+
+## 6. Gate-level blocks
+
+The gate counts below are taken from the generated file.
+
+### 6.1 Carry-look-ahead adder/subtractor: `CLA4`, `CLA8`, `ADD16`
+
+`CLA4` (26 gates). With `Pi = Ai ⊕ Bi` (propagate) and `Gi = Ai·Bi` (generate):
+
+```
+C1 = G0 + P0·C0
+C2 = G1 + P1·G0 + P1·P0·C0
+C3 = G2 + P2·G1 + P2·P1·G0 + P2·P1·P0·C0
+Si = Pi ⊕ Ci
+PG = P3·P2·P1·P0                                  (group propagate)
+GG = G3 + P3·G2 + P3·P2·G1 + P3·P2·P1·G0          (group generate)
+```
+
+Every carry is a two-level AND-OR of the inputs, so no carry ripples inside a group.
+
+`CLA8` is two `CLA4` groups plus a second-level look-ahead unit on the group signals:
+
+```
+B' = B ⊕ SUB (each bit),   C0 = SUB            (SUB = 1: A + B' + 1 = A − B)
+C4   = G0g + P0g·C0
+COUT = G1g + P1g·G0g + P1g·P0g·C0
+```
+
+For SUB the ALU uses `C = NOT COUT` (borrow), so after `SUB`, `C = 1` exactly when `Ra < Rb`.
+
+`ADD16` (used by the multiplier) has four `CLA4` groups and a look-ahead unit with `C4 = GG0`, `C8 = GG1 + PG1·GG0`, `C12 = GG2 + PG2·GG1 + PG2·PG1·GG0`.
+
+### 6.2 Radix-4 Booth (bit-pair recoded) multiplier: `BREC`, `PPROW`, `BOOTH8`
+
+The multiplier Y is cut into overlapping triplets (y2i+1, y2i, y2i−1). Each triplet becomes a digit in {−2, −1, 0, +1, +2}, so an 8-bit multiplier needs only 5 partial products instead of 8. The operands are unsigned, so y−1 = 0 and the multiplier is zero-extended (y8 = y9 = 0); the fifth group (0, 0, y7) covers the top bit.
+
+Recoding table and the `BREC` equations (8 gates):
+
+| y2i+1 y2i y2i−1 | digit | ONE | TWO | NEG |
+|---|---|---|---|---|
+| 0 0 0 | 0 | 0 | 0 | 0 |
+| 0 0 1 | +1 | 1 | 0 | 0 |
+| 0 1 0 | +1 | 1 | 0 | 0 |
+| 0 1 1 | +2 | 0 | 1 | 0 |
+| 1 0 0 | −2 | 0 | 1 | 1 |
+| 1 0 1 | −1 | 1 | 0 | 1 |
+| 1 1 0 | −1 | 1 | 0 | 1 |
+| 1 1 1 | 0 | 0 | 0 | 1 (harmless: −0 = 0) |
+
+```
+ONE = y2i ⊕ y2i−1        TWO = y2i+1·y2i'·y2i−1' + y2i+1'·y2i·y2i−1        NEG = y2i+1
+```
+
+`PPROW` (32 gates) makes one 10-bit partial product: `Vj = (ONE·Xj + TWO·Xj−1) ⊕ NEG` for j = 0..8, and `V9 = NEG` (sign). XOR with NEG gives the one's complement. The `+1` that completes the two's complement of row i is not added separately: it is wired into the empty bit 2i of row i+1. Row i+1 is shifted 2 places left, so its bits 2i and 2i+1 are free.
+
+`BOOTH8` has 5 `BREC`, 5 `PPROW` and 4 `ADD16`. Row i is shifted left by 2i and sign-extended to 16 bits, and the rows are summed by the CLA adders. The ALU takes the low 8 bits, and `C = P8 + … + P15` (product > 255).
+
+**Worked example: 12 × 9** (printed by `tools/report_tables.py booth`, which mirrors the circuit):
+
+X (multiplicand) = 12 = 00001100, Y (multiplier) = 9 = 00001001.
+
+| group i | y(2i+1) y(2i) y(2i−1) | digit | ONE TWO NEG | row value | 10-bit row V = (ONE?X:TWO?2X:0) xor NEG |
+|---|---|---|---|---|---|
+| 0 | 0 1 0 | +1 | 1 0 0 | +1 × 12 × 4⁰ = +12 | 0000001100 |
+| 1 | 1 0 0 | −2 | 0 1 1 | −2 × 12 × 4¹ = −96 | 1111100111 |
+| 2 | 0 0 1 | +1 | 1 0 0 | +1 × 12 × 4² = +192 | 0000001100 |
+| 3 | 0 0 0 | 0 | 0 0 0 | 0 | 0000000000 |
+| 4 | 0 0 0 | 0 | 0 0 0 | 0 | 0000000000 |
+
+Sum of row values = 12 − 96 + 192 = 108. The rows as the 16-bit adder operands (row 1's `+1` correction appears in OP2 at bit 2):
+
+```
+OP0  0000000000001100   (+12)    row 0: +1 x X
+OP1  1111111110011100   (-100)   row 1: one's complement of 2X (= -25), shifted 2 left
+OP2  0000000011000100   (+196)   row 2: X shifted 4 left (= 192), plus bit 2 = NEG1 = the +1
+                                 that completes row 1's two's complement (worth 4)
+OP3  0000000000000000   (+0)
+OP4  0000000000000000   (+0)
+sum  0000000001101100   = 108   (low 8 bits 0x6c, C = 0)
+```
+
+Row 1 is therefore worth −100 + 4 = −96 = −2 × 12 × 4, as the recoding says.
+
+The multiplier is tested exhaustively: all 65 536 operand pairs, with the product and C compared to Python.
+
+### 6.3 Magnitude comparator: `CMP4`, `CMP8`
+
+K-map minimisation of a 2-bit comparator (A1A0 vs B1B0), printed by `tools/qm.py` (Quine–McCluskey with exact minimum cover):
+
+```
+GT: minterms [4, 8, 9, 12, 13, 14]
+A1A0\B1B0  00  01  11  10
+  00    0   0   0   0
+  01    1   0   0   0
+  11    1   1   0   1
+  10    1   1   0   0
+  GT = A1B1' + A0B1'B0' + A1A0B0'
+
+EQ: minterms [0, 5, 10, 15]
+A1A0\B1B0  00  01  11  10
+  00    1   0   0   0
+  01    0   1   0   0
+  11    0   0   1   0
+  10    0   0   0   1
+  EQ = A1'A0'B1'B0' + A1'A0B1'B0 + A1A0'B1B0' + A1A0B1B0
+
+LT: minterms [1, 2, 3, 6, 7, 11]
+A1A0\B1B0  00  01  11  10
+  00    0   1   1   1
+  01    0   0   1   1
+  11    0   0   0   0
+  10    0   0   1   0
+  LT = A1'B1 + A0'B1B0 + A1'A0'B0
+```
+
+EQ has no adjacent 1s, so it cannot be simplified in SOP form; it is really `(A1 ⊙ B1)(A0 ⊙ B0)`. A 4-bit SOP would have far more terms, so `CMP4` (28 gates) uses the same idea with equality signals `Xi = Ai ⊙ Bi` (XNOR). The 2-bit `GT` above equals `A1B1' + X1·A0B0'` (expand `X1` and absorb).
+
+```
+GT4 = A3B3' + X3·A2B2' + X3X2·A1B1' + X3X2X1·A0B0'
+LT4 = A3'B3 + X3·A2'B2 + X3X2·A1'B1 + X3X2X1·A0'B0
+EQ4 = X3X2X1X0
+GT = GT4 + EQ4·GTI      LT = LT4 + EQ4·LTI      EQ = EQ4·EQI     (cascade inputs, 7485 style)
+```
+
+`CMP8` cascades two `CMP4`s. The low nibble gets `GTI, EQI, LTI = 0, 1, 0` and feeds its outputs into the high nibble's cascade inputs. It is tested on all 65 536 pairs.
+
+### 6.4 BCD → 7-segment decoder: `SEG7DEC`
+
+Inputs W X Y Z (W = MSB) of the BCD digit; 10–15 are don't cares. K-maps and minimised SOPs from `tools/qm.py`. The generator takes these equations directly from `qm.py`, so the circuit and the report cannot disagree.
+
+```
+segment a: minterms [0, 2, 3, 5, 6, 7, 8, 9]       segment b: minterms [0, 1, 2, 3, 4, 7, 8, 9]
+WX\YZ  00  01  11  10                               WX\YZ  00  01  11  10
+  00    1   0   1   1                                 00    1   1   1   1
+  01    0   1   1   1                                 01    1   0   1   0
+  11    x   x   x   x                                 11    x   x   x   x
+  10    1   1   x   x                                 10    1   1   x   x
+  a = Y + W + X'Z' + XZ                               b = X' + Y'Z' + YZ
+
+segment c: minterms [0, 1, 3, 4, 5, 6, 7, 8, 9]    segment d: minterms [0, 2, 3, 5, 6, 8, 9]
+  00    1   1   1   0                                 00    1   0   1   1
+  01    1   1   1   1                                 01    0   1   0   1
+  11    x   x   x   x                                 11    x   x   x   x
+  10    1   1   x   x                                 10    1   1   x   x
+  c = Z + Y' + X                                      d = W + YZ' + X'Z' + X'Y + XY'Z
+
+segment e: minterms [0, 2, 6, 8]                    segment f: minterms [0, 4, 5, 6, 8, 9]
+  00    1   0   0   1                                 00    1   0   0   0
+  01    0   0   0   1                                 01    1   1   0   1
+  11    x   x   x   x                                 11    x   x   x   x
+  10    1   0   x   x                                 10    1   1   x   x
+  e = YZ' + X'Z'                                      f = W + Y'Z' + XZ' + XY'
+
+segment g: minterms [2, 3, 4, 5, 6, 8, 9]
+  00    0   0   1   1
+  01    1   1   0   1
+  11    x   x   x   x
+  10    1   1   x   x
+  g = W + YZ' + X'Y + XY'
+```
+
+(Rows are WX = 00, 01, 11, 10 and columns YZ = 00, 01, 11, 10, in Gray-code order.) The decoder input is a whole output-port byte. Bit 7 is a blanking input BI, and each segment is `seg_on · BI'` (34 gates in total). The program blanks leading zeros and error results by writing `0x80`. Tested on all 256 port values.
+
+### 6.5 Stack pointer: synchronous up/down counter from D flip-flops (`SPCOUNTER`)
+
+Requirements: 8 bits, SP = 0xFF after reset, decrement on push (`EN = 1, PUSH = 1`), increment on pop (`EN = 1, PUSH = 0`), hold otherwise. It must also provide `SPN`, the value SP will have after the clock, because POP and RET read `RAM[SP+1]` in the same cycle.
+
+Design decision: the flip-flops store **Q = NOT SP**. Logisim flip-flops power up as 0, so Q = 00 reads as SP = FF without a preset network. With Q = SP', a push (SP − 1) is **Q + 1** and a pop (SP + 1) is **Q − 1**.
+
+State table (3-bit slice shown; the 8-bit counter has the same structure):
+
+| SP | Q2 Q1 Q0 | PUSH (EN=1, PUSH=1): next SP / next Q | POP (EN=1, PUSH=0): next SP / next Q | hold (EN=0) |
+|---|---|---|---|---|
+| 7 | 000 | 6 / 001 | 0 / 111 | 7 / 000 |
+| 6 | 001 | 5 / 010 | 7 / 000 | 6 / 001 |
+| 5 | 010 | 4 / 011 | 6 / 001 | 5 / 010 |
+| 4 | 011 | 3 / 100 | 5 / 010 | 4 / 011 |
+| 3 | 100 | 2 / 101 | 4 / 011 | 3 / 100 |
+| 2 | 101 | 1 / 110 | 3 / 100 | 2 / 101 |
+| 1 | 110 | 0 / 111 | 2 / 101 | 1 / 110 |
+| 0 | 111 | 7 / 000 | 1 / 110 | 0 / 111 |
+
+D flip-flop excitation table (D = next state). The design uses the toggle condition T = Q(t) ⊕ Q(t+1), because it has a simple pattern:
+
+| Q(t) | Q(t+1) | D | T |
+|---|---|---|---|
+| 0 | 0 | 0 | 0 |
+| 0 | 1 | 1 | 1 |
+| 1 | 0 | 0 | 1 |
+| 1 | 1 | 1 | 0 |
+
+Excitation table of the 3-bit slice (D inputs = next Q):
+
+| Q2 Q1 Q0 | EN PUSH | D2 D1 D0 | T2 T1 T0 |
+|---|---|---|---|
+| 000 | 1 1 | 001 | 001 |
+| 000 | 1 0 | 111 | 111 |
+| 001 | 1 1 | 010 | 011 |
+| 001 | 1 0 | 000 | 001 |
+| 010 | 1 1 | 011 | 001 |
+| 010 | 1 0 | 001 | 011 |
+| 011 | 1 1 | 100 | 111 |
+| 011 | 1 0 | 010 | 001 |
+| 100 | 1 1 | 101 | 001 |
+| 100 | 1 0 | 011 | 111 |
+| 101 | 1 1 | 110 | 011 |
+| 101 | 1 0 | 100 | 001 |
+| 110 | 1 1 | 111 | 001 |
+| 110 | 1 0 | 101 | 011 |
+| 111 | 1 1 | 000 | 111 |
+| 111 | 1 0 | 110 | 001 |
+| any | 0 x | = Q | 000 |
+
+Reading the T columns: counting up, bit i toggles when all lower bits are 1; counting down, when all lower bits are 0. Equations (8 bits, i = 0..7), implemented with 41 gates and 8 D flip-flops:
+
+```
+UP0 = EN·PUSH          UP(i+1) = UPi·Qi         (Q counts up   = SP decrements: push)
+DN0 = EN·PUSH'         DN(i+1) = DNi·Qi'        (Q counts down = SP increments: pop)
+Ti  = UPi + DNi
+Di  = Qi ⊕ Ti
+SPi  = Qi'      (the flip-flop's inverted output)
+SPNi = Di'      (the next SP value: the pop/return address)
+```
+
+All flip-flops share one clock (NCLK), so the counter is synchronous. Tested in Logisim by `TB_SP`, which runs a 250-cycle random push/pop/hold sequence against Python: 0 mismatches.
+
+### 6.6 Keypad encoder and key-ready latch: `KEYPAD`, `KEYLATCH`
+
+`KEYPAD` is a Logisim 16→4 Priority Encoder. Its output is the key code; its group-select output is the key strobe `KSTB` (any key pressed).
+
+`KEYLATCH` stores the code and remembers that a key is waiting. The rising edge of the strobe clocks a 4-bit register (`KEYREG`) and a D flip-flop `KRFF` with D = 1, so key-ready is set. Three buffers delay the strobe (`KCLK`), so the code is already stable when it is clocked in. The `IN` instruction clears key-ready through the flip-flop's asynchronous clear: `CLRKR = INOP · NCLK`, active in the execute half of the IN cycle, after the register write at the NCLK edge. Key-ready feeds `STAT` (polling) and `INTREQ = KR · IE` (interrupts).
+
+## 7. Software
+
+### 7.1 Assembler (`tools/asm.py`)
+
+Two passes. It supports labels, `;` comments, `.org`, `.equ`, `.db`, `.dw`, `.include`, and constant expressions (`+ - * // % & | ^ << >>`, unary `-` and `~`, parentheses) through a safe expression evaluator (Python's `ast`, numbers and symbols only). Every mnemonic of §4 is supported, including `STAT`. It reports, with file and line: unknown mnemonics, wrong operand counts, bad registers, undefined or duplicate symbols, values that do not fit their field, code beyond 0xFF (the PC is 8 bits), and two pieces of code at the same address. Output is a Logisim `v2.0 raw` image (8 hex words per line) and a listing (address, hex word, source).
+
+```
+python3 tools/asm.py programs/calc_int.asm -o rom/calc_int.txt -l build/calc_int.lst
+```
+
+### 7.2 Reference model (`tools/sim.py`)
+
+Cycle-accurate: one `step()` is one clock cycle with the same fetch-then-execute order, interrupt rule, stall rule and BUSY behaviour as the circuit. Its `trace_line()` prints exactly the columns the circuit harness prints (PC IR R0..R7 FZ FC FG SP IE SLEEP KR P0..P6 BUSY HALTED). This lets the integration test compare the two traces as text.
+
+```
+python3 tools/sim.py rom/calc_int.txt --keys "1 2 * 9 =" [--trace]
+```
+
+### 7.3 The calculator program (`programs/calc_core.asm`)
+
+Registers: R4 = A, R5 = B, R6 = operator (10 `+`, 11 `−`, 12 `×`, 13 `÷`, 14 compare), R7 = state. R0..R3 are scratch.
+
+**Input state machine.** State is kept in R7 (0, 1, 2).
+
+```mermaid
+stateDiagram-v2
+    [*] --> S0: power-on (clear)
+    S0: S0 entering A
+    S1: S1 entering B
+    S2: S2 result shown
+    S0 --> S0: digit / A ← 10A + d
+    S0 --> S1: + − × ÷ / OP ← key
+    S0 --> S1: = / OP ← compare
+    S1 --> S1: digit / B ← 10B + d
+    S1 --> S1: + − × ÷ / OP ← key
+    S1 --> S2: = / compute, show result and lamps
+    S2 --> S0: digit / clear, A ← d
+    S2 --> S2: operator or = / ignored
+    S0 --> S0: C / clear
+    S1 --> S0: C / clear
+    S2 --> S0: C / clear
+```
+
+State table (next state / action):
+
+| Present state | digit d | `+ − × ÷` | `=` | `C` |
+|---|---|---|---|---|
+| S0 (R7=0) entering A | S0 / A ← 10A+d (ignored if > 255), show A | S1 / OP ← key | S1 / OP ← compare | S0 / clear, show 0 |
+| S1 (R7=1) entering B | S1 / B ← 10B+d (ignored if > 255), show B | S1 / OP ← key | S2 / compute, show result, lamps | S0 / clear, show 0 |
+| S2 (R7=2) result shown | S0 / clear, A ← d, show A | S2 / ignored | S2 / ignored | S0 / clear, show 0 |
+
+**Routines.**
+
+* `digit`: decimal entry `X ← X×10 + d` through `x10add`, which uses MUL and then ADD. A digit that would take the number over 255 is ignored (C = 1 from either operation).
+* `do_add`: ADD; carry out turns on the E lamp and blanks the display.
+* `do_sub`: SUB. On a borrow it computes `B − A` and turns on the minus lamp.
+* `do_mul`: MUL; C (product > 255) turns on the E lamp.
+* `do_div`: B = 0 is an error. Otherwise it calls `div`, then shows the quotient, and converts the remainder with `dig3` onto ports 6, 3, 4.
+* `do_cmp`: CMP; then BLT/BEQ select the `<`, `=` or `>` lamp.
+* `dig3`: binary → BCD by repeated subtraction of 100 and then 10 (`dv`), with leading-zero blanking.
+* `showres`: writes the three digits to ports 0–2.
+* `clear`: resets the registers, all displays and the lamps.
+
+**Restoring division (`div`).** Shift–subtract on the 16-bit pair R1:R4 (partial remainder : dividend/quotient). Each step shifts the pair left, subtracts B from the remainder, and on a borrow restores it (quotient bit 0); otherwise the quotient bit is 1. The shifted-out bit 8 of the remainder is kept in R2, so the 9-bit trial subtraction works with 8-bit `SUB`: if bit 8 was set the remainder is certainly ≥ B. Worked example **100 ÷ 7** (printed by `tools/report_tables.py div`, which follows the routine step by step):
+
+A = 100 = 01100100, B = 7 = 00000111.
+
+| step | R (remainder) after shift-in | R − B | borrow? | action | Q register (dividend bits still to come, then quotient bits) |
+|---|---|---|---|---|---|
+| 1 | 0 (000000000) | −7 | yes | restore, q=0 | 11001000 |
+| 2 | 1 (000000001) | −6 | yes | restore, q=0 | 10010000 |
+| 3 | 3 (000000011) | −4 | yes | restore, q=0 | 00100000 |
+| 4 | 6 (000000110) | −1 | yes | restore, q=0 | 01000000 |
+| 5 | 12 (000001100) | 5 | no | keep, q=1 | 10000001 |
+| 6 | 11 (000001011) | 4 | no | keep, q=1 | 00000011 |
+| 7 | 8 (000001000) | 1 | no | keep, q=1 | 00000111 |
+| 8 | 2 (000000010) | −5 | yes | restore, q=0 | 00001110 |
+
+Quotient = 00001110 = 14, remainder = 2 (100 = 7 × 14 + 2). The calculator shows ` 14` and remainder `  2`.
+
+### 7.4 Interrupt build and polling build
+
+Both builds include `calc_core.asm` and differ only in `getkey`:
+
+```asm
+; calc_int.asm: sleep until the key interrupt (KEYV = RAM 0x00 key code, KEYF = 0x01 flag)
+getkey: DI                   ; no interrupt between testing the flag and sleeping
+        LD R0, [KEYF]
+        LDI R1, #0
+        CMP R0, R1
+        BNE gk1              ; a key is already waiting
+        WAIT                 ; IE <- 1 and sleep until the key interrupt: BUSY stops
+        JMP getkey
+gk1:    ST R1, [KEYF]        ; consume the key (R1 = 0)
+        LD R0, [KEYV]
+        RET
+
+        .org 0xF0            ; interrupt handler: entered through the INT word
+isr:    PUSH R0
+        IN R0                ; key code -> R0, clears key-ready
+        ST R0, [KEYV]
+        LDI R0, #1
+        ST R0, [KEYF]
+        POP R0
+        RETI
+
+; calc_poll.asm: programmed I/O
+getkey: STAT R0              ; key-ready -> bit 0
+        LDI  R1, #1
+        AND  R0, R0, R1
+        BEQ  getkey          ; spin: BUSY counts every cycle
+        IN   R0
+        RET
+```
+
+### 7.5 The Phase 1 calculator (`programs/calc_phase1.asm`)
+
+For the Phase 1 evaluation (+ and − on screen with polled input), this program uses **only Phase 1 instructions**: no stack, no MUL, no CMP, no interrupts. `test_only_phase1_instructions` checks this on the assembled image. Without CALL, each routine ends by jumping back to the key loop. `×10` is `2X + 8X` with SHL and ADD, and comparisons are `SUB` into a scratch register (C = borrow). It handles the same + and − cases as the full calculator (overflow E lamp, minus lamp, clear, entry limit, a new calculation after a result). It runs on the same circuit after loading `rom/calc_phase1.txt` into `ROM_POLL` (see `docs/demo.md`).
+
+## 8. Interrupts vs polling: measurement
+
+The BUSY counter counts the clock cycles in which the CPU is not stalled. Each demo was run on both builds with identical key timing: first key at cycle 20, then one key every 400 cycles. The same numbers appear in the headless circuit runs (§9), where the circuit's BUSY column equals the model's on every cycle.
+
+| demo | keys | cycles | BUSY interrupt build | BUSY polling build | CPU busy (interrupt) |
+|---|---|---|---|---|---|
+| mul_12x9 | `1 2 * 9 =` | 2020 | 406 | 2020 | 20 % |
+| div_100by7 | `1 0 0 / 7 =` | 2420 | 639 | 2420 | 26 % |
+| add_overflow | `2 0 0 + 1 0 0 =` | 3220 | 613 | 3220 | 19 % |
+| sub_negative | `5 - 9 =` | 1620 | 324 | 1620 | 20 % |
+| cmp_less | `3 7 = 5 2 =` | 2420 | 491 | 2420 | 20 % |
+| cmp_equal | `4 4 = 4 4 =` | 2420 | 493 | 2420 | 20 % |
+| cmp_greater | `5 2 = 3 7 =` | 2420 | 494 | 2420 | 20 % |
+| clear | `1 2 * 9 = C` | 2420 | 478 | 2420 | 20 % |
+| add_25p17 | `2 5 + 1 7 =` | 2420 | 502 | 2420 | 21 % |
+| div_by_zero | `5 / 0 =` | 1620 | 303 | 1620 | 19 % |
+| div_255by16 | `2 5 5 / 1 6 =` | 2820 | 764 | 2820 | 27 % |
+| div_rem_3dig | `2 5 4 / 1 2 7 =` | 3220 | 849 | 3220 | 26 % |
+| div_rem_big | `2 5 3 / 1 2 7 =` | 3220 | 860 | 3220 | 27 % |
+| mul_overflow | `1 6 * 1 6 =` | 2420 | 457 | 2420 | 19 % |
+| sub_zero | `7 - 7 =` | 1620 | 322 | 1620 | 20 % |
+| entry_limit | `2 5 6 =` | 1620 | 292 | 1620 | 18 % |
+| new_after_res | `1 + 1 = 3 + 4 =` | 3220 | 635 | 3220 | 20 % |
+| **all** | | 41140 | 8922 | 41140 | 22 % |
+
+BUSY over time for `1 2 × 9 =` (sampled every 100 cycles):
+
+| cycle | key pressed in this interval | BUSY interrupt | BUSY polling |
+|---|---|---|---|
+| 100 | 1 | 100 | 100 |
+| 200 | - | 123 | 200 |
+| 300 | - | 123 | 300 |
+| 400 | - | 123 | 400 |
+| 500 | 2 | 202 | 500 |
+| 600 | - | 202 | 600 |
+| 700 | - | 202 | 700 |
+| 800 | - | 202 | 800 |
+| 900 | C (×) | 243 | 900 |
+| 1000 | - | 243 | 1000 |
+| 1100 | - | 243 | 1100 |
+| 1200 | - | 243 | 1200 |
+| 1300 | 9 | 318 | 1300 |
+| 1400 | - | 318 | 1400 |
+| 1500 | - | 318 | 1500 |
+| 1600 | - | 318 | 1600 |
+| 1700 | E (=) | 397 | 1700 |
+| 1800 | - | 406 | 1800 |
+| 1900 | - | 406 | 1900 |
+| 2000 | - | 406 | 2000 |
+
+**Interpretation.** With polling, the CPU executes the `STAT / LDI / AND / BEQ` loop all the time, so BUSY equals the cycle count. In the interrupt build, BUSY climbs only while a key is being processed. In the table above that is 41 to 88 cycles per key: the interrupt, the handler, the state machine and the BCD display. The longest in any demo is 266 cycles, the `=` of 253 ÷ 127, which divides and converts a three-digit remainder. BUSY is frozen while the CPU sleeps in WAIT. The first interval also includes the start-up `clear` routine. Over all demos the CPU is busy 22 % of the time; the rest of the time it is free (in real hardware it could be powered down). The test uses one key every 400 cycles. On real hardware clocked at a few MHz, human key presses would be about a million cycles apart, so the interrupt-driven CPU would be idle almost all the time, while the polling CPU would still be 100 % busy.
+
+## 9. Verification and results
+
+### 9.1 How it was tested
+
+Each layer was checked on its own before the next was built on it:
+
+1. **Primitive geometry.** Port positions of every Logisim primitive used were measured by loading a probe circuit into Logisim itself through its Java API (`tools/harness/LogiHarness.java`), not guessed.
+2. **Static checks while generating.** Every net has exactly one driver and at least one reader, all ports on a net have the same bit width, no two nets share a point, labels follow Logisim's rules (§9.4). After generation, Logisim's own loader is used to lint the file for unconnected inputs, dangling wires and width conflicts: **0 problems**.
+3. **Block tests.** Test vectors are applied to each subcircuit headless, exhaustively where cheap. All expected values come from independent Python references (`sim.py`'s ALU, `qm.py`, `control_ref.py`), never from the circuit.
+4. **Cross-check with Logisim's own test-vector runner** (`Logisim-evolution -w`) on four circuits.
+5. **Sequential tests.** The SP counter in `TB_SP`, 250 random push/pop/hold cycles.
+6. **CPU integration (TESTBENCH).** The assembled ROM image and a scripted key sequence are loaded, the CPU runs headless, and **all 26 trace columns are compared with `sim.py` on every cycle**: PC, IR, R0–R7, Z, C, G, SP, IE, SLEEP, KR, P0–P6, BUSY, HALTED. This covers the two instruction-test programs, every acceptance demo in both builds, and the Phase 1 calculator.
+7. **Whole system (`main`)**, the circuit a user clicks. The POLL pin is set and the keypad Buttons are pressed (their state is set exactly as the Poke Tool sets it). The 26 columns are again compared on every cycle. In addition, on every cycle, every 7-segment display, status lamp, BUSY/PC hex digit and mode lamp is read at its input pins and must show what its port or signal holds. At the end, the decoded digits must read the expected answer.
+8. **The checks themselves were checked.** A deliberately broken copy of the circuit (the LESS and GREATER lamp labels swapped) must fail, and it does, at the first cycle where the `<` lamp should light.
+
+### 9.2 Test summary
+
+From `python3 tests/run_all.py --regen` (excerpt of the log):
+
+```
+lint problems: 0
+Ran 39 tests in 0.162s
+OK
+CLA4: 512 vectors, 0 failed                (exhaustive)
+CLA8: 131072 vectors, 0 failed             (exhaustive: A, B, SUB)
+ADD16: 4007 vectors, 0 failed              (edge cases + random)
+CMP4: 1024 vectors, 0 failed               (exhaustive incl. cascade inputs)
+CMP8: 65536 vectors, 0 failed              (exhaustive)
+SEG7DEC: 256 vectors, 0 failed             (exhaustive)
+BREC: 8 vectors, 0 failed                  (exhaustive)
+PPROW: 1536 vectors, 0 failed              (exhaustive)
+BOOTH8: 65536 vectors, 0 failed            (exhaustive)
+ALU: 14611 vectors, 0 failed               (769 operand pairs x every operation)
+CONTROL: 94208 vectors, 0 failed           (all 65536 instruction words; branches x all flag values)
+KEYPAD: 18 vectors, 0 failed
+TB_SP: 250 cycles, 0 mismatches
+official -w SEG7DEC: exit 0; Passed: 256, Failed: 0
+official -w CMP4: exit 0; Passed: 1024, Failed: 0
+official -w BREC: exit 0; Passed: 8, Failed: 0
+official -w CLA4: exit 0; Passed: 512, Failed: 0
+CIRCUIT BLOCK TESTS: PASS
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 55s
+
+SUMMARY
+  PASS  ROM images (rom/*.txt)         3 programs assembled
+  PASS  calc8.circ generated + lint    lint problems: 0
+  PASS  Python unit tests              39 tests, OK (0s)
+  PASS  Circuit block tests            12 subcircuits, 378324 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (73s)
+  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (55s)
+ALL TESTS PASS
+```
+
+The 94 integration traces:
+
+| Group | Runs | What |
+|---|---|---|
+| `phase1`, `phase2` | 2 | instruction tests: every ALU op and flag, LD/ST, branches taken and not taken, STAT/IN polling (Phase 1); MUL with overflow, nested CALL/RET, PUSH/POP, three key interrupts with RETI, WAIT, EI/DI (Phase 2) |
+| `int:*`, `poll:*` | 34 | every acceptance demo, both builds, on TESTBENCH |
+| `p1:*` | 12 | Phase 1 calculator on TESTBENCH |
+| `main:int:*`, `main:poll:*`, `main:p1:*` | 46 | the same demos on the `main` circuit, keypad buttons pressed, displays and lamps checked each cycle |
+
+### 9.3 Acceptance demos
+
+All pass in `sim.py`, in the headless TESTBENCH run (identical traces), and on the `main` circuit with the Buttons pressed (identical traces, and the decoded displays shown here):
+
+| Demo | Keys | Result display | Remainder | Lamps | sim | TESTBENCH | main |
+|---|---|---|---|---|---|---|---|
+| 12 × 9 = 108 | `1 2 × 9 =` | `108` | | | ✔ | ✔ | ✔ |
+| 100 ÷ 7 = 14 r 2 | `1 0 0 ÷ 7 =` | ` 14` | `  2` | | ✔ | ✔ | ✔ |
+| 200 + 100 → overflow | `2 0 0 + 1 0 0 =` | blank | | E | ✔ | ✔ | ✔ |
+| 5 − 9 → −4 | `5 − 9 =` | `  4` | | − | ✔ | ✔ | ✔ |
+| compare 37 vs 52 | `3 7 = 5 2 =` | blank | | < | ✔ | ✔ | ✔ |
+| compare 44 vs 44 | `4 4 = 4 4 =` | blank | | = | ✔ | ✔ | ✔ |
+| compare 52 vs 37 | `5 2 = 3 7 =` | blank | | > | ✔ | ✔ | ✔ |
+| C clears | `1 2 × 9 = C` | `  0` | | | ✔ | ✔ | ✔ |
+| BUSY: polling vs interrupt | any | | | | ✔ | ✔ | ✔ |
+
+Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 254÷127 = 2 r 0, 253÷127 = 1 r 126 (three-digit remainder), 16×16 (E), 7−7 = 0, the 0–255 entry limit, and a new calculation straight after a result. Display images from headless runs: [12 × 9](img/main_12x9.png) (interrupt build), [5 − 9](img/main_5minus9_poll.png) (polling build).
+
+### 9.4 Bugs found by the tests (and fixed in the circuit, not in the tests)
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `LD R5,[0x20]` returned the byte just stored to 0x21; `POP` returned 0 | Logisim's RAM latches its read data on the clock edge by default, but the design needs a combinational read in the execute phase | RAM attribute `asyncread = true`; writes stay on the NCLK edge |
+| The test bench's program/key ROMs held only 256 words | Without an explicit `contents` attribute Logisim falls back to 256×8 contents, whatever the address width says | the generator always writes contents of the right size |
+| GUI removed the labels `Clock` and `RAM` with a warning | a label may not equal a component name (case-insensitive) | renamed (SYSCLK, DATARAM); the generator now checks every label against all Logisim tool and circuit names |
+| A pin label `d` clashed with `D` | labels are unique case-insensitively | renamed |
+| Two display wires touched | routing | each segment wire has its own track; the generator rejects shared points |
+
+## 10. Syllabus coverage
+
+| Unit | Topic | Where in the build | Where in this report |
+|---|---|---|---|
+| I | Booth / bit-pair recoded multiplication | `BREC`, `PPROW`, `BOOTH8` (radix-4, 5 partial products), MUL | §6.2 (table, worked example 12 × 9) |
+| I | Integer division (restoring) | `div` routine in `calc_core.asm` (shift–subtract with 9-bit trial) | §7.3 (worked example 100 ÷ 7) |
+| I | K-map / Quine–McCluskey minimisation | `SEG7DEC` (equations generated by `tools/qm.py`), comparator | §6.3, §6.4 |
+| II | Carry-look-ahead adder | `CLA4`, `CLA8` (two-level look-ahead), `ADD16` | §6.1 |
+| II | Magnitude comparator | `CMP4` (7485-style), `CMP8` cascade, CMP instruction, compare mode | §6.3 |
+| II | Encoder | `KEYPAD` priority encoder (16 → 4) | §6.6 |
+| II | Decoder | `OPDEC`, `EDEC`, `FDEC` (control), register-write decoder, port decoder, `SEG7DEC` | §5.3, §6.4 |
+| II | Multiplexer | ALU result/carry, write-back, PC, RAM address/data, register read ports, program select | §5.2 |
+| II | Registers | register file, IR, FLAGS, PC, output ports, key register | §5.2 |
+| III | Synchronous up/down counter from flip-flops | `SPCOUNTER` (8 D flip-flops) | §6.5 (state, excitation tables, equations) |
+| III | State machine with diagram + table | calculator input FSM (R7) | §7.3 |
+| IV | ISA, addressing modes, branches | 33 instructions, 5 addressing modes, 5 branch conditions | §4 |
+| IV | Stack, CALL/RET, subroutines | SP counter, CALL/RET/PUSH/POP, nested subroutines in `calc_core.asm` | §4, §6.5, §7.3 |
+| IV | Assembler | `tools/asm.py` | §7.1 |
+| V | Fetch/execute, control signals | two-phase clock, fetch logic | §5.1 |
+| V | Hardwired control | `CONTROL` | §5.3 (full control-signal table) |
+| V | ROM/RAM | program ROMs 1024×16, data RAM 256×8 | §5.2 |
+| V | Interrupts vs programmed I/O | key interrupt, INT word, WAIT, RETI; polling build; BUSY counter | §4, §5.1, §7.4, §8 |
+
+## 11. Changes to the given ISA and spec
+
+All of these are implemented identically in `sim.py`, `asm.py`, `control_ref.py` and the circuit (the integration tests would fail otherwise).
+
+1. **New instruction `STAT Rd` (`F d 2 0`)**: Rd ← key-ready in bit 0. The given ISA has no way to read the key-ready status, which the polling build needs ("loop on a status bit").
+2. **`WAIT` also sets IE.** If the program did `EI` then `WAIT`, a key arriving between them would be handled before the WAIT, and the CPU would then sleep with that key already stored (a lost wake-up). The program checks for a key with interrupts disabled, then `WAIT` enables interrupts and sleeps in one step.
+3. **The INT word also clears SLEEP** (it is what wakes the CPU from WAIT). It pushes the PC of the instruction that was not executed, so RETI resumes exactly there. The assembler accepts `INT a8` (`E7aa`) for completeness, but it is meant for the hardware only: executed from ROM it would return to itself.
+4. **Flags are fully defined** (§4): every ALU op writes Z, C and G. Logic ops, NOT and MOV clear C; G is set only by CMP; for CMP, Z = equal, C = less, G = greater.
+5. **PC timing.** The PC is written once per cycle on the execute edge (PC+1, a jump target or a return address) instead of "PC ← PC+1 at fetch" plus a second write for jumps. The visible behaviour is identical, and CALL pushes PC+1.
+6. **Sub-operation fields.** E-group operation in IR[10:8]. F group decoded by IR[7:4]: 0 IN, 1 OUT, 2 STAT, F = WAIT/HALT selected by IR[0]. These match the given encodings; the spec did not say which bits are decoded. Branch conditions 5–7 are never taken.
+7. **Third remainder digit (port 6).** A remainder can be up to 254, so the remainder display has three digits (port 6 = hundreds), not two.
+8. **Blank digit.** A port value with bit 7 set (`0x80`) blanks its display. Used for leading zeros and errors.
+9. **Calculator conventions.** Compare mode is entered as `A = B =`, because the keypad has no separate compare key. Numbers are entered in 0–255 (a digit that would exceed 255 is ignored). Operator keys are ignored while a result is shown (no chaining). A digit after a result starts a new calculation.
+10. **Program ROMs on `main`.** The ROMs live on `main`, outside the CPU subcircuit, so the same CPU is used by the test bench. `main` has both builds preloaded (`ROM_INT`, `ROM_POLL`), and the `POLL` pin selects one, so the two can be compared without reloading.
+11. **Halt stops BUSY too.** BUSY counts cycles in which the CPU is neither waiting nor halted.
+12. **SP stored complemented** in its flip-flops, so it resets to 0xFF with plain clear-to-0 flip-flops (§6.5).
+
+## 12. Limitations and what is not done
+
+* **Microprogrammed control unit (optional stretch goal): not built.** Only the hardwired control unit exists.
+* **GUI clicking.** Every demo was verified in headless runs of `main`, with the Buttons set to pressed exactly as Logisim's Poke Tool sets them and the display inputs read every cycle. A person following `docs/demo.md` in the GUI is the final check. The headless runs do not cover screen repainting or mouse handling, which belong to Logisim, not to this design.
+* **Calculator range.** Operands are 0–255 and there is no sign entry: a negative result is shown as its magnitude with the minus lamp. A result cannot be used as the next operand (no chaining). There is no decimal point.
+* **One-key buffer.** The key latch holds one key. A key pressed while the CPU is still busy is not lost: it waits in the latch, and is read as soon as the CPU asks for the next key. But if two keys are pressed before the CPU reads the first of them, only the second is kept. The longest key action takes 266 clock cycles, about 0.5 s at a 1 kHz tick rate (one clock cycle = two ticks), so this needs very fast clicking.
+* **Speed in the GUI** depends on the computer: Logisim's auto-tick runs as fast as it can up to the chosen frequency.
+
+## 13. Reproducing everything
+
+Python 3 (standard library only) and Logisim-evolution 5.1 (`/Applications/Logisim-evolution.app`) are the only requirements.
+
+```bash
+python3 tests/run_all.py --regen        # regenerate calc8.circ, assemble the ROMs, run every test
+python3 tools/report_tables.py all      # every computed table in this report
+python3 tools/qm.py                     # K-maps and minimised equations
+```
