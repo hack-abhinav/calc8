@@ -83,7 +83,7 @@ python3 tools/sim.py rom/calc_int.txt --keys "1 2 * 9 =" --trace  # one line per
 ## Run the tests
 
 ```bash
-python3 tests/run_all.py            # assemble the ROMs, then every test (about 4 minutes)
+python3 tests/run_all.py            # assemble the ROMs, then every test (about 5 minutes)
 python3 tests/run_all.py --regen    # also regenerate calc8.circ first
 ```
 
@@ -93,9 +93,9 @@ The suite covers:
 * Block tests: 472 532 test vectors on 13 subcircuits (exhaustive where cheap), the SP counter sequence, and a cross-check with Logisim's own test-vector runner.
 * 94 integration runs: the CPU (`TESTBENCH`) and the whole `main` circuit, with keypad buttons pressed. Their traces must equal `sim.py` on every cycle, and the displays and lamps must show the right values. That is 225 066 cycles compared.
 * The 46 `main` runs again with every key held for 390 cycles, like a slow click: a held key must count once.
-* All 94 integration runs again with the CPU on the microprogrammed control unit.
+* All 94 integration runs again with the CPU on the microprogrammed control unit, and once more with the control unit switched in the middle of every clock cycle.
 
-Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). The acceptance demos were also clicked by hand in the Logisim-evolution 5.1.0 GUI (report §9.5).
+Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). The acceptance demos, and switching the `MICRO` pin while the calculator runs, were also clicked by hand in the Logisim-evolution 5.1.0 GUI (report §9.5).
 
 Single parts:
 
@@ -107,6 +107,7 @@ python3 tests/integration.py int:mul_12x9      # one demo on the CPU test bench
 python3 tests/integration.py main              # every demo on the main circuit
 python3 tests/integration.py main --hold 390   # the same, each key held 390 cycles
 python3 tests/integration.py --micro           # all traces on the microprogrammed control unit
+python3 tests/integration.py --flip-micro      # all traces, control unit switched every cycle
 ```
 
 ## Regenerate the circuit

@@ -21,6 +21,9 @@
                                                  click): a held key must still count once
     python3 tests/integration.py --micro         everything, with the CPU running on the
                                                  microprogrammed control unit (MCONTROL)
+    python3 tests/integration.py --flip-micro    everything, with the control unit switched
+                                                 (MICRO / UCODE flipped) in the middle of every
+                                                 cycle, while the control word is in use
 
 A mismatch is reported with the first differing cycle and columns. It is a bug to fix in
 the circuit or the model, never a reason to relax the comparison.
@@ -46,6 +49,7 @@ CIRC = os.environ.get("CALC8_CIRC", os.path.join(ROOT, "calc8.circ"))
 OUT = os.path.join(ROOT, "build", "integ")
 HOLD = 20   # cycles a keypad Button stays pressed on main (--hold)
 MICRO = 0   # 1: the CPU uses the microprogrammed control unit (--micro)
+FLIP = 0    # k > 0: flip MICRO / UCODE mid-cycle every k cycles (--flip-micro sets 1)
 PROBES =(["CPU/PC", "CPU/IR"] + [f"REGFILE/R{i}" for i in range(8)] +
           ["CPU/" + n for n in sim.TRACE_COLUMNS[10:]])
 assert len(PROBES) == len(sim.TRACE_COLUMNS)
@@ -158,10 +162,12 @@ def run_case(case):
         presses = ",".join(f"{c}:KEY_{k:X}" for c, k in sorted(sched.items()))
         args = ["run", CIRC, "main", "-set", f"POLL={0 if build == 'int' else 1}",
                 "-set", f"MICRO={MICRO}", *load,
+                *(["-toggle", f"MICRO:{FLIP}"] if FLIP else []),
                 "-press", presses, "-hold", str(HOLD), "-n", str(cycles),
                 "-p", ",".join(PROBES + DISPLAYS)]
     else:
         args = ["run", CIRC, "TESTBENCH", "-set", f"UCODE={MICRO}", "-l", rom_path, "PROG",
+                *(["-toggle", f"UCODE:{FLIP}"] if FLIP else []),
                 "-l", key_path,
                 "KEYS", "-n", str(cycles), "-p", ",".join(PROBES)]
     rc, out, err = harness(args)
@@ -218,10 +224,13 @@ def run_case(case):
 
 
 def main(argv):
-    global HOLD, MICRO
+    global HOLD, MICRO, FLIP
     if "--micro" in argv:
         MICRO = 1
         argv = [a for a in argv if a != "--micro"]
+    if "--flip-micro" in argv:
+        FLIP = 1
+        argv = [a for a in argv if a != "--flip-micro"]
     if "--hold" in argv:
         i = argv.index("--hold")
         HOLD = int(argv[i + 1])
@@ -249,6 +258,7 @@ def main(argv):
             print(f"  {'PASS' if ok else 'FAIL'} {name:22s} {dt:5.1f}s  {msg}")
     held = f", keys held {HOLD} cycles on main" if HOLD != 20 else ""
     held += ", microprogrammed control" if MICRO else ""
+    held += ", control unit switched every cycle" if FLIP else ""
     print(f"INTEGRATION: {len(sel) - failed}/{len(sel)} traces identical to the model, "
           f"{total_cycles} cycles compared{held}, {time.time() - t0:.0f}s")
     return 1 if failed else 0

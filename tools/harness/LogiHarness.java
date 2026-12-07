@@ -14,6 +14,8 @@
 //         -set NAME=v          drive input pin NAME of the top circuit before the first cycle
 //         -press c:LABEL,...   press Button LABEL in cycle c (0-based), mid-cycle while the clock
 //                              is high; it is released -hold cycles later (default 20)
+//         -toggle NAME:k       flip 1-bit input pin NAME at the same mid-cycle point in every k-th
+//                              cycle, starting from its -set value (or 0)
 //         -png <file> [scale]  after the run, draw the top circuit (with its signal values) to PNG
 //   png   <file.circ> <circuit> <out.png> [scale]   draw a circuit without running it
 //   A -p label that names neither a pin nor a tunnel reads the input ends of that component
@@ -357,6 +359,8 @@ public class LogiHarness {
     Map<Long, List<String>> presses = new HashMap<>();
     Map<String, Long> sets = new LinkedHashMap<>();
     int hold = 20;
+    String toggle = null;  // -toggle NAME:k flips input pin NAME every k cycles, mid-cycle
+    long togglePeriod = 0;
     String png = null;
     double pngScale = 1.0;
     for (int i = from; i < args.length; i++) {
@@ -367,6 +371,11 @@ public class LogiHarness {
         case "-every" -> every = Integer.parseInt(args[++i]);
         case "-changes" -> changes = true;
         case "-hold" -> hold = Integer.parseInt(args[++i]);
+        case "-toggle" -> {
+          String[] kv = args[++i].split(":");
+          toggle = kv[0];
+          togglePeriod = Long.parseLong(kv[1]);
+        }
         case "-png" -> {
           png = args[++i];
           if (i + 1 < args.length && args[i + 1].matches("[0-9.]+")) pngScale = Double.parseDouble(args[++i]);
@@ -397,6 +406,7 @@ public class LogiHarness {
     Map<Long, List<String>> releases = new HashMap<>();
     for (Map.Entry<Long, List<String>> e : presses.entrySet())
       releases.computeIfAbsent(e.getKey() + hold, k -> new ArrayList<>()).addAll(e.getValue());
+    long toggleVal = toggle == null ? 0 : sets.getOrDefault(toggle, 0L);
     prop.propagate();
     List<Probe> ps = new ArrayList<>();
     for (String s : probes) ps.add(probe(st, s));
@@ -410,9 +420,11 @@ public class LogiHarness {
       prop.toggleClocks();
       prop.propagate();
       List<String> up = releases.get(cyc), down = presses.get(cyc);
-      if (up != null || down != null) {  // mid-cycle, clock high: after fetch, before execute
+      boolean flip = toggle != null && (cyc + 1) % togglePeriod == 0;
+      if (up != null || down != null || flip) {  // mid-cycle, clock high: after fetch, before execute
         if (up != null) for (String b : up) setButton(st, b, false);
         if (down != null) for (String b : down) setButton(st, b, true);
+        if (flip) driveInput(st, toggle, toggleVal ^= 1);
         prop.propagate();
       }
       prop.toggleClocks();

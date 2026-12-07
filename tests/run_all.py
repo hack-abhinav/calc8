@@ -14,6 +14,8 @@ Steps:
   5. the main-circuit demos again with every key held 390 cycles (a slow click), to show
      that a held key is read once
   6. step 4 again with the CPU on the microprogrammed control unit (MCONTROL)
+  7. step 4 again with the control unit switched (MICRO / UCODE flipped) in the middle
+     of every cycle, to show that MICRO may be changed while a program runs
 """
 import os
 import re
@@ -88,6 +90,13 @@ def main(argv):
                        [sys.executable, "tests/integration.py", "--micro"])
     m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
     results.append(("Microprogrammed control", rc == 0,
+                    f"{m.group(1)}/{m.group(2)} traces identical, {m.group(3)} cycles "
+                    f"compared ({dt:.0f}s)" if m else "no summary"))
+
+    rc, out, dt = step("integration with the control unit switched every cycle",
+                       [sys.executable, "tests/integration.py", "--flip-micro"])
+    m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
+    results.append(("MICRO switched every cycle", rc == 0,
                     f"{m.group(1)}/{m.group(2)} traces identical, {m.group(3)} cycles "
                     f"compared ({dt:.0f}s)" if m else "no summary"))
 

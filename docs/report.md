@@ -292,7 +292,7 @@ The microcode is not typed by hand. `tools/control_ref.py` derives every microwo
 | WAIT | 1fe | 0a0000 | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | 1 | . | . | . | . |
 | HALT | 1ff | 200000 | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | 1 | . | . |
 
-How it was tested: `MCONTROL` alone against the hardwired reference on 94 208 vectors (§9.2). One flipped microcode bit makes that test fail (128 vectors). The whole CPU was then run on it for all 94 integration traces, which must again equal `sim.py` on every cycle. Corrupting every ADD microword makes the `main` overflow demo fail with `MICRO` = 1 and still pass with `MICRO` = 0, which shows the switch really selects the unit.
+How it was tested: `MCONTROL` alone against the hardwired reference on 94 208 vectors (§9.2). One flipped microcode bit makes that test fail (128 vectors). The whole CPU was then run on it for all 94 integration traces, which must again equal `sim.py` on every cycle. Corrupting every ADD microword makes the `main` overflow demo fail with `MICRO` = 1 and still pass with `MICRO` = 0, which shows the switch really selects the unit. Finally, all 94 traces are run once more with the unit switched in the middle of every clock cycle (after the fetch edge, while the control word is in use), so the units alternate from one instruction to the next. They still equal `sim.py`, so `MICRO` may be poked while a program runs. With the corrupted microcode this run fails at the first affected ADD, so it really exercises both units. By hand in the Logisim GUI, `MICRO` was poked to 1 and back to 0 while the calculator ran, and every result was right (§9.5).
 
 Hardwired vs microprogrammed, in this design: the hardwired unit uses 3 decoders, 3 multiplexers and 20 gates and is fastest; the microprogrammed unit replaces most of that with a 12 288-bit ROM. Changing an instruction's behaviour then means changing a ROM word, not rewiring gates.
 
@@ -714,7 +714,7 @@ Each layer was checked on its own before the next was built on it:
 8. **The checks themselves were checked.** A deliberately broken copy of the circuit (the LESS and GREATER lamp labels swapped) must fail, and it does, at the first cycle where the `<` lamp should light.
 9. **Long key presses.** A person's click holds a Button down for many clock cycles. The 46 `main` runs are repeated with every key held for 390 cycles (keys are 400 cycles apart), and every trace must still equal the model. It does, so a held key is read once: the key-ready flip-flop is set by the rising edge of the key strobe, not by its level.
 10. **By hand in the Logisim GUI** (§9.5): the demos were clicked with the mouse in Logisim-evolution itself.
-11. **Microprogrammed control.** `MCONTROL` is block-tested like `CONTROL`, and all 94 integration traces are run again with the CPU on `MCONTROL` (§5.4).
+11. **Microprogrammed control.** `MCONTROL` is block-tested like `CONTROL`. All 94 integration traces are run again with the CPU on `MCONTROL`, and once more with the control unit switched in the middle of every cycle (§5.4).
 
 ### 9.2 Test summary
 
@@ -722,7 +722,7 @@ From `python3 tests/run_all.py --regen` (excerpt of the log; the comments in bra
 
 ```
 lint problems: 0
-Ran 41 tests in 1.856s
+Ran 41 tests in 1.803s
 OK
 CLA4: 512 vectors, 0 failed                [exhaustive]
 CLA8: 131072 vectors, 0 failed             [exhaustive: A, B, SUB]
@@ -743,18 +743,20 @@ official -w CMP4: exit 0; Passed: 1024, Failed: 0
 official -w BREC: exit 0; Passed: 8, Failed: 0
 official -w CLA4: exit 0; Passed: 512, Failed: 0
 CIRCUIT BLOCK TESTS: PASS
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 54s
-INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 27s
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, microprogrammed control, 53s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 56s
+INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 29s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, microprogrammed control, 55s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, control unit switched every cycle, 56s
 
 SUMMARY
   PASS  ROM images (rom/*.txt)         3 programs assembled
   PASS  calc8.circ generated + lint    lint problems: 0
   PASS  Python unit tests              41 tests, OK (2s)
-  PASS  Circuit block tests            13 subcircuits, 472532 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (75s)
-  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (54s)
-  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (27s)
-  PASS  Microprogrammed control        94/94 traces identical, 225066 cycles compared (53s)
+  PASS  Circuit block tests            13 subcircuits, 472532 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (73s)
+  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (56s)
+  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (29s)
+  PASS  Microprogrammed control        94/94 traces identical, 225066 cycles compared (55s)
+  PASS  MICRO switched every cycle     94/94 traces identical, 225066 cycles compared (56s)
 ALL TESTS PASS
 ```
 
@@ -817,6 +819,18 @@ Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 
 | | `C 9 9 - 1 0 0 =` | `  1`, − lamp |
 
 Load Image… read the file without asking for its format. The extra cases of §9.3 (÷0, three-digit remainders and so on) were not repeated by hand; the headless runs of `main` cover them.
+
+**Microprogrammed control.** After `MCONTROL` was added, a copy of the generated `calc8.circ` was opened the same way (interrupt build, 4.0 kHz, Poke Tool) and the `MICRO` pin was poked by hand while the clock ran:
+
+| Step | Clicked | Shown |
+|---|---|---|
+| `MICRO` poked from 0 to 1 while the CPU slept | | `MICRO` pin shows `1`; result still `0`, interrupts-enabled and WAIT lamps still on |
+| on `MCONTROL` (`MICRO` = 1) | `1 2 x 9 =` | `108`; BUSY `0196` (406 cycles, the same count as `sim.py`) |
+| | `C 1 0 0 / 7 =` | ` 14`, remainder `  2` |
+| | `C 5 - 9 =` | `  4`, − lamp |
+| | `C 3 7 = 5 2 =` | `<` lamp |
+| `MICRO` poked back to 0 in the middle of a calculation | `C 2 5 3 /`, poke `MICRO`, `1 2 7 =` | `  1`, remainder `126`; `MICRO` pin shows `0` |
+| `MCONTROL` double-clicked in the circuit list | | the mapping logic, `CSTORE` (ROM 512 × 24) and the microword fields |
 
 ![Logisim GUI after clicking 1 2 x 9 =: the result displays show 108](img/gui_12x9.jpg)
 
