@@ -11,6 +11,8 @@ Steps:
      subcircuit, the SP counter sequence, and Logisim's own -w test-vector runner
   4. integration: the CPU (TESTBENCH) and the whole main circuit, trace-compared with
      the model on every cycle for every demo, including the displays and lamps on main
+  5. the main-circuit demos again with every key held 390 cycles (a slow click), to show
+     that a held key is read once
 """
 import os
 import re
@@ -72,6 +74,13 @@ def main(argv):
     m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
     results.append(("Integration traces", rc == 0,
                     f"{m.group(1)}/{m.group(2)} traces identical, {m.group(3)} cycles "
+                    f"compared ({dt:.0f}s)" if m else "no summary"))
+
+    rc, out, dt = step("main demos with long key presses",
+                       [sys.executable, "tests/integration.py", "main", "--hold", "390"])
+    m = re.search(r"INTEGRATION: (\d+)/(\d+) traces identical to the model, (\d+) cycles", out)
+    results.append(("Long key presses (390 cycles)", rc == 0,
+                    f"{m.group(1)}/{m.group(2)} main traces identical, {m.group(3)} cycles "
                     f"compared ({dt:.0f}s)" if m else "no summary"))
 
     print("\n" + "=" * 78 + "\nSUMMARY")

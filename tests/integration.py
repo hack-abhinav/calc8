@@ -17,6 +17,8 @@
     python3 tests/integration.py phase1 phase2   the instruction test programs only
     python3 tests/integration.py int:mul_12x9    one demo of one build ("int" or "poll")
     python3 tests/integration.py main            all demos on the main circuit
+    python3 tests/integration.py main --hold 390 the same, each key held 390 cycles (a slow
+                                                 click): a held key must still count once
 
 A mismatch is reported with the first differing cycle and columns. It is a bug to fix in
 the circuit or the model, never a reason to relax the comparison.
@@ -40,7 +42,8 @@ JAR = os.environ.get("LOGISIM_JAR",
                      "/Applications/Logisim-evolution.app/Contents/app/logisim-evolution-5.1.0-all.jar")
 CIRC = os.environ.get("CALC8_CIRC", os.path.join(ROOT, "calc8.circ"))
 OUT = os.path.join(ROOT, "build", "integ")
-PROBES = (["CPU/PC", "CPU/IR"] + [f"REGFILE/R{i}" for i in range(8)] +
+HOLD = 20   # cycles a keypad Button stays pressed on main (--hold)
+PROBES =(["CPU/PC", "CPU/IR"] + [f"REGFILE/R{i}" for i in range(8)] +
           ["CPU/" + n for n in sim.TRACE_COLUMNS[10:]])
 assert len(PROBES) == len(sim.TRACE_COLUMNS)
 # main circuit: displays (7-segment inputs a..g,dp packed LSB first), lamps, hex digits
@@ -151,7 +154,8 @@ def run_case(case):
                 return name, False, 0, "main's built-in ROM differs from the assembled program", 0
         presses = ",".join(f"{c}:KEY_{k:X}" for c, k in sorted(sched.items()))
         args = ["run", CIRC, "main", "-set", f"POLL={0 if build == 'int' else 1}", *load,
-                "-press", presses, "-n", str(cycles), "-p", ",".join(PROBES + DISPLAYS)]
+                "-press", presses, "-hold", str(HOLD), "-n", str(cycles),
+                "-p", ",".join(PROBES + DISPLAYS)]
     else:
         args = ["run", CIRC, "TESTBENCH", "-l", rom_path, "PROG", "-l", key_path,
                 "KEYS", "-n", str(cycles), "-p", ",".join(PROBES)]
@@ -209,6 +213,14 @@ def run_case(case):
 
 
 def main(argv):
+    global HOLD
+    if "--hold" in argv:
+        i = argv.index("--hold")
+        HOLD = int(argv[i + 1])
+        argv = argv[:i] + argv[i + 2:]
+        if not 1 <= HOLD < KEY_SPACING:
+            print(f"--hold must be 1..{KEY_SPACING - 1} (keys are {KEY_SPACING} cycles apart)")
+            return 2
     os.makedirs(OUT, exist_ok=True)
     import gen_circ  # noqa: E402  (compiles tools/harness/LogiHarness.java into build/ if needed)
     gen_circ.ensure_harness()
@@ -227,8 +239,9 @@ def main(argv):
             total_cycles += n
             failed += not ok
             print(f"  {'PASS' if ok else 'FAIL'} {name:22s} {dt:5.1f}s  {msg}")
+    held = f", keys held {HOLD} cycles on main" if HOLD != 20 else ""
     print(f"INTEGRATION: {len(sel) - failed}/{len(sel)} traces identical to the model, "
-          f"{total_cycles} cycles compared, {time.time() - t0:.0f}s")
+          f"{total_cycles} cycles compared{held}, {time.time() - t0:.0f}s")
     return 1 if failed else 0
 
 

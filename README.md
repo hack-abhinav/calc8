@@ -92,8 +92,9 @@ The suite covers:
 * 39 Python unit tests.
 * Block tests: 378 324 test vectors on 12 subcircuits (exhaustive where cheap), the SP counter sequence, and a cross-check with Logisim's own test-vector runner.
 * 94 integration runs: the CPU (`TESTBENCH`) and the whole `main` circuit, with keypad buttons pressed. Their traces must equal `sim.py` on every cycle, and the displays and lamps must show the right values. That is 225 066 cycles compared.
+* The 46 `main` runs again with every key held for 390 cycles, like a slow click: a held key must count once.
 
-Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary).
+Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). The acceptance demos were also clicked by hand in the Logisim-evolution 5.1.0 GUI (report §9.5).
 
 Single parts:
 
@@ -103,6 +104,7 @@ python3 tests/circuit_tests.py all             # block tests
 python3 tests/integration.py                   # all traces
 python3 tests/integration.py int:mul_12x9      # one demo on the CPU test bench
 python3 tests/integration.py main              # every demo on the main circuit
+python3 tests/integration.py main --hold 390   # the same, each key held 390 cycles
 ```
 
 ## Regenerate the circuit

@@ -659,6 +659,8 @@ Each layer was checked on its own before the next was built on it:
 6. **CPU integration (TESTBENCH).** The assembled ROM image and a scripted key sequence are loaded, the CPU runs headless, and **all 26 trace columns are compared with `sim.py` on every cycle**: PC, IR, R0–R7, Z, C, G, SP, IE, SLEEP, KR, P0–P6, BUSY, HALTED. This covers the two instruction-test programs, every acceptance demo in both builds, and the Phase 1 calculator.
 7. **Whole system (`main`)**, the circuit a user clicks. The POLL pin is set and the keypad Buttons are pressed (their state is set exactly as the Poke Tool sets it). The 26 columns are again compared on every cycle. In addition, on every cycle, every 7-segment display, status lamp, BUSY/PC hex digit and mode lamp is read at its input pins and must show what its port or signal holds. At the end, the decoded digits must read the expected answer.
 8. **The checks themselves were checked.** A deliberately broken copy of the circuit (the LESS and GREATER lamp labels swapped) must fail, and it does, at the first cycle where the `<` lamp should light.
+9. **Long key presses.** A person's click holds a Button down for many clock cycles. The 46 `main` runs are repeated with every key held for 390 cycles (keys are 400 cycles apart), and every trace must still equal the model. It does, so a held key is read once: the key-ready flip-flop is set by the rising edge of the key strobe, not by its level.
+10. **By hand in the Logisim GUI** (§9.5): the demos were clicked with the mouse in Logisim-evolution itself.
 
 ### 9.2 Test summary
 
@@ -686,14 +688,16 @@ official -w CMP4: exit 0; Passed: 1024, Failed: 0
 official -w BREC: exit 0; Passed: 8, Failed: 0
 official -w CLA4: exit 0; Passed: 512, Failed: 0
 CIRCUIT BLOCK TESTS: PASS
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 55s
+INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 49s
+INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 25s
 
 SUMMARY
   PASS  ROM images (rom/*.txt)         3 programs assembled
   PASS  calc8.circ generated + lint    lint problems: 0
   PASS  Python unit tests              39 tests, OK (0s)
-  PASS  Circuit block tests            12 subcircuits, 378324 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (73s)
-  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (55s)
+  PASS  Circuit block tests            12 subcircuits, 378324 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (72s)
+  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (49s)
+  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (25s)
 ALL TESTS PASS
 ```
 
@@ -708,19 +712,19 @@ The 94 integration traces:
 
 ### 9.3 Acceptance demos
 
-All pass in `sim.py`, in the headless TESTBENCH run (identical traces), and on the `main` circuit with the Buttons pressed (identical traces, and the decoded displays shown here):
+All pass in `sim.py`, in the headless TESTBENCH run (identical traces), and on the `main` circuit with the Buttons pressed (identical traces, and the decoded displays shown here). The last column is the check by hand in the Logisim GUI (§9.5):
 
-| Demo | Keys | Result display | Remainder | Lamps | sim | TESTBENCH | main |
-|---|---|---|---|---|---|---|---|
-| 12 × 9 = 108 | `1 2 × 9 =` | `108` | | | ✔ | ✔ | ✔ |
-| 100 ÷ 7 = 14 r 2 | `1 0 0 ÷ 7 =` | ` 14` | `  2` | | ✔ | ✔ | ✔ |
-| 200 + 100 → overflow | `2 0 0 + 1 0 0 =` | blank | | E | ✔ | ✔ | ✔ |
-| 5 − 9 → −4 | `5 − 9 =` | `  4` | | − | ✔ | ✔ | ✔ |
-| compare 37 vs 52 | `3 7 = 5 2 =` | blank | | < | ✔ | ✔ | ✔ |
-| compare 44 vs 44 | `4 4 = 4 4 =` | blank | | = | ✔ | ✔ | ✔ |
-| compare 52 vs 37 | `5 2 = 3 7 =` | blank | | > | ✔ | ✔ | ✔ |
-| C clears | `1 2 × 9 = C` | `  0` | | | ✔ | ✔ | ✔ |
-| BUSY: polling vs interrupt | any | | | | ✔ | ✔ | ✔ |
+| Demo | Keys | Result display | Remainder | Lamps | sim | TESTBENCH | main | GUI |
+|---|---|---|---|---|---|---|---|---|
+| 12 × 9 = 108 | `1 2 × 9 =` | `108` | | | ✔ | ✔ | ✔ | ✔ |
+| 100 ÷ 7 = 14 r 2 | `1 0 0 ÷ 7 =` | ` 14` | `  2` | | ✔ | ✔ | ✔ | ✔ |
+| 200 + 100 → overflow | `2 0 0 + 1 0 0 =` | blank | | E | ✔ | ✔ | ✔ | ✔ |
+| 5 − 9 → −4 | `5 − 9 =` | `  4` | | − | ✔ | ✔ | ✔ | ✔ |
+| compare 37 vs 52 | `3 7 = 5 2 =` | blank | | < | ✔ | ✔ | ✔ | ✔ |
+| compare 44 vs 44 | `4 4 = 4 4 =` | blank | | = | ✔ | ✔ | ✔ | ✔ |
+| compare 52 vs 37 | `5 2 = 3 7 =` | blank | | > | ✔ | ✔ | ✔ | ✔ |
+| C clears | `1 2 × 9 = C` | `  0` | | | ✔ | ✔ | ✔ | ✔ |
+| BUSY: polling vs interrupt | any | | | | ✔ | ✔ | ✔ | ✔ |
 
 Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 254÷127 = 2 r 0, 253÷127 = 1 r 126 (three-digit remainder), 16×16 (E), 7−7 = 0, the 0–255 entry limit, and a new calculation straight after a result. Display images from headless runs: [12 × 9](img/main_12x9.png) (interrupt build), [5 − 9](img/main_5minus9_poll.png) (polling build).
 
@@ -733,6 +737,33 @@ Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 
 | GUI removed the labels `Clock` and `RAM` with a warning | a label may not equal a component name (case-insensitive) | renamed (SYSCLK, DATARAM); the generator now checks every label against all Logisim tool and circuit names |
 | A pin label `d` clashed with `D` | labels are unique case-insensitively | renamed |
 | Two display wires touched | routing | each segment wire has its own track; the generator rejects shared points |
+
+### 9.5 Check by hand in the Logisim GUI
+
+`calc8.circ` was opened in the Logisim-evolution 5.1.0 GUI on macOS, and the keys were clicked with the mouse, following `docs/demo.md`: Auto-Tick Frequency 4.0 kHz, Auto-Tick Enabled, Poke Tool. The file opened with no dialog or warning. Before any key, the result showed `0` and the interrupts-enabled and WAIT lamps were on.
+
+| Program | Clicked | Shown |
+|---|---|---|
+| interrupt build (POLL reset value `0x0`) | `1 2 x 9 =` | `108` |
+| | `C 1 0 0 / 7 =` | ` 14`, remainder `  2` |
+| | `C 5 - 9 =` | `  4`, − lamp |
+| | `C 3 7 = 5 2 =` | `<` lamp |
+| | `C 2 0 0 + 1 0 0 =` | blank, E lamp |
+| | `C` | `  0`, lamps off |
+| | `4 4 = 4 4 =` | `=` lamp |
+| | `C 5 2 = 3 7 =` | `>` lamp |
+| | no key for 4 s | BUSY did not change; interrupts-enabled and WAIT lamps on |
+| polling build (POLL **Reset value** set to `0x1`, then **Simulate > Reset Simulation**) | no key | BUSY kept climbing, about 2 000 cycles per second (the full 4.0 kHz tick rate, two ticks per cycle); interrupts-enabled and WAIT lamps off |
+| | `1 2 x 9 =` | `108` |
+| | `C 5 - 9 =` | `  4`, − lamp |
+| Phase 1 calculator (`rom/calc_phase1.txt` loaded into `ROM_POLL` with **Load Image…**, then Reset Simulation) | `1 2 + 3 4 =` | ` 46` |
+| | `C 9 9 - 1 0 0 =` | `  1`, − lamp |
+
+Load Image… read the file without asking for its format. The extra cases of §9.3 (÷0, three-digit remainders and so on) were not repeated by hand; the headless runs of `main` cover them.
+
+![Logisim GUI after clicking 1 2 x 9 =: the result displays show 108](img/gui_12x9.jpg)
+
+*Figure 2. Part of the Logisim-evolution window (dark theme, zoom 100 %) after `1 2 x 9 =` was clicked by hand in the interrupt build.*
 
 ## 10. Syllabus coverage
 
@@ -777,14 +808,14 @@ All of these are implemented identically in `sim.py`, `asm.py`, `control_ref.py`
 ## 12. Limitations and what is not done
 
 * **Microprogrammed control unit (optional stretch goal): not built.** Only the hardwired control unit exists.
-* **GUI clicking.** Every demo was verified in headless runs of `main`, with the Buttons set to pressed exactly as Logisim's Poke Tool sets them and the display inputs read every cycle. A person following `docs/demo.md` in the GUI is the final check. The headless runs do not cover screen repainting or mouse handling, which belong to Logisim, not to this design.
+* **GUI checked on one computer.** The acceptance demos were clicked by hand in Logisim-evolution 5.1.0 on macOS (§9.5). Other Logisim versions and operating systems were not tried. The extra cases of §9.3 were checked only in the headless runs of `main`.
 * **Calculator range.** Operands are 0–255 and there is no sign entry: a negative result is shown as its magnitude with the minus lamp. A result cannot be used as the next operand (no chaining). There is no decimal point.
 * **One-key buffer.** The key latch holds one key. A key pressed while the CPU is still busy is not lost: it waits in the latch, and is read as soon as the CPU asks for the next key. But if two keys are pressed before the CPU reads the first of them, only the second is kept. The longest key action takes 266 clock cycles, about 0.5 s at a 1 kHz tick rate (one clock cycle = two ticks), so this needs very fast clicking.
 * **Speed in the GUI** depends on the computer: Logisim's auto-tick runs as fast as it can up to the chosen frequency.
 
 ## 13. Reproducing everything
 
-Python 3 (standard library only) and Logisim-evolution 5.1 (`/Applications/Logisim-evolution.app`) are the only requirements.
+The requirements are Python 3 (standard library only), Logisim-evolution 5.1 (`/Applications/Logisim-evolution.app`), and a JDK (`javac`) to compile the test harness.
 
 ```bash
 python3 tests/run_all.py --regen        # regenerate calc8.circ, assemble the ROMs, run every test

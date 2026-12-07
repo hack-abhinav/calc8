@@ -105,6 +105,8 @@ While doing this, point at the `interrupts enabled` and `WAIT` lamps. After each
 | Clicking a key selects it instead of pressing it | choose the **Poke Tool** (hand) |
 | Garbage after switching POLL | set POLL's **Reset value** (not by poking) and choose **Simulate > Reset Simulation** |
 | Very slow | **Simulate > Auto-Tick Frequency**: try a higher value |
+| A box "Edit/specify a components label" opens when you click the POLL pin | click **Cancel**; it only renames the pin |
+| On quitting, Logisim asks what to do with unsaved changes | choose **Discard**. Setting the tick frequency or loading a ROM image marks the file as changed; discarding keeps `calc8.circ` exactly as generated (the tests read the built-in ROMs from it) |
 | Anything else | **Simulate > Reset Simulation** and start again |
 
-The same demos are checked automatically, without the GUI, by `python3 tests/run_all.py`.
+The same demos are checked automatically, without the GUI, by `python3 tests/run_all.py`. This script was also followed by hand in Logisim-evolution 5.1.0 on macOS (report §9.5).
