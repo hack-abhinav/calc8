@@ -1,17 +1,17 @@
-# CALC-8: 30 likely viva questions, with short answers
+# CALC-8: 43 likely viva questions, with short answers
 
 Section numbers (§) refer to `docs/report.md`.
 
 ## The system
 
 **1. What does your project do, in one sentence?**
-It is a calculator. You click keys in Logisim, and an assembly program running on an 8-bit CPU we built inside the same circuit reads the keys, does the arithmetic, and writes the answer to 7-segment displays.
+It is a calculator. You click keys in Logisim, and an assembly program running on an 8-bit CPU we built inside the same circuit reads the keys, does the arithmetic, and writes the answer to 7-segment displays. With the `FP` pin set, it is a floating-point calculator: the numbers are IEEE half precision and a gate-level FPU inside the CPU does the arithmetic.
 
 **2. Why is it called a Harvard architecture?**
 Program and data are in separate memories with separate buses. Instructions come from a 1024 × 16 ROM (addressed by the PC); data and the stack are in a 256 × 8 RAM. The CPU can therefore fetch an instruction and access data in the same cycle, and instructions can be 16 bits wide while data is 8 bits.
 
 **3. The ROM has 1024 words but the PC is 8 bits. Why?**
-The spec fixes the ROM at 1024 × 16 and the PC at 8 bits. The PC is zero-extended to 10 bits (a Bit Extender), so only the first 256 words are reachable. Our largest program uses 181 words.
+The spec fixes the ROM at 1024 × 16 and the PC at 8 bits. The PC is zero-extended to 10 bits (a Bit Extender), so only the first 256 words are reachable. Our largest program, the FP calculator, uses 215 words.
 
 **4. How does one instruction execute? (fetch/execute)**
 One instruction per clock cycle. On the rising edge of CLK (fetch), the IR loads `ROM[PC]`, or the INT word on an interrupt, or a NOP while sleeping. During the cycle the hardwired control decodes the IR into control signals. On the falling edge (execute), the register file, flags, RAM, SP, PC and output ports are written. They are all clocked by `NCLK = NOT CLK`, so they see the same edge.
@@ -42,8 +42,8 @@ The multiplier is zero-extended: y−1 = 0, y8 = y9 = 0. A fifth group (0, 0, y7
 **12. How does your division work?**
 In software, by restoring division: 8 steps of shift–subtract. The remainder:quotient pair is shifted left; if `remainder − B` does not borrow, the quotient bit is 1, otherwise the subtraction is undone (restored) and the bit is 0. A 9th remainder bit is kept in a register so the trial subtraction is correct when the shifted remainder is ≥ 256. 100 ÷ 7 gives 14 remainder 2 (§7.3).
 
-**13. Why is division in software but multiplication in hardware?**
-The spec asks for a hardware Booth multiplier as a taught block, and division as an algorithm. A combinational divider would need 8 cascaded subtract-and-select stages, so a short loop of SUB/SHL instructions is the usual trade-off.
+**13. Why is integer division in software but multiplication in hardware?**
+The spec asks for a hardware Booth multiplier as a taught block, and division as an algorithm. A combinational divider would need 8 cascaded subtract-and-select stages, so a short loop of SUB/SHL instructions is the usual trade-off. For floating point we did build the divider in hardware (`FDIV`, 14 rows, question 36), because the FPU must give a correctly rounded result in one instruction.
 
 ## Logic design (Unit I, II, III)
 
@@ -57,9 +57,9 @@ One K-map per segment over the BCD inputs W X Y Z, with 10–15 as don't cares, 
 EQ's 1s (A = B) are never adjacent on the K-map, so every minterm stays a separate prime implicant. That is why the circuit uses XNOR gates, a multi-level form, instead of a flat SOP.
 
 **17. Where are the encoder, decoders and multiplexers?**
-* **Encoder:** the keypad's priority encoder, 16 → 4.
-* **Decoders:** the opcode decoder (4 → 16) and sub-op decoders in the control unit; the register-write decoder (3 → 8); the output-port decoder; the 7-segment decoders.
-* **Multiplexers:** the ALU result and carry, the write-back source, the next PC, the RAM address and data, the register read ports, the branch condition, and the program-ROM select.
+* **Encoders:** the keypad's priority encoder (17 keys → 5-bit code), and the priority encoders that find the leading 1 when the FPU normalises (`FADDSUB`, `ITOF`).
+* **Decoders:** the opcode decoder (4 → 16) and sub-op decoders in the control unit; the register-write decoder (3 → 8); the output-port decoder (4 → 16); the FPU's operation and byte decoders; the decimal-point decoder; the 7-segment decoders.
+* **Multiplexers:** the ALU result and carry, the write-back source, the next PC, the RAM address and data, the register read ports, the branch condition, the flag source (`FLAGMUX`), the program-ROM select, and the FPU's barrel shifters and result selection.
 
 **18. How did you design the stack pointer counter?**
 It is an 8-bit synchronous up/down counter from D flip-flops. From the excitation table, bit i must toggle (`T = Q ⊕ Q+`) when all lower bits are 1 (counting up) or all 0 (counting down):
@@ -84,7 +84,7 @@ Three states in R7: S0 entering A, S1 entering B, S2 result shown.
 ## Processor design (Unit IV and V)
 
 **21. Hardwired vs microprogrammed control: which did you build, and why?**
-Hardwired. A 4 → 16 opcode decoder and two sub-decoders give one line per instruction, and each control signal is an OR of those lines, for example `MW = ST + CALL + PUSH + INT`. It is fast and small for an ISA this size. We also built the optional microprogrammed unit, `MCONTROL`: a 512 × 24 control ROM holds one microword per instruction, addressed by mapping logic (opcode, sub-op field, IR[0]). A microword bit BR ANDed with the branch condition handles conditional branches, and two multiplexers route the register fields. The `MICRO` pin selects which unit drives the CPU. Both give identical signals, which the tests check on every instruction word, so the calculator works the same either way, even when the switch is flipped in every clock cycle. A microprogrammed unit is easier to change (edit a ROM word) but needs a ROM lookup; ours has no micro-PC because every instruction takes one cycle.
+Hardwired. A 4 → 16 opcode decoder and two sub-decoders give one line per instruction, and each control signal is an OR of those lines, for example `MW = ST + CALL + PUSH + INT`. It is fast and small for an ISA this size. We also built the optional microprogrammed unit, `MCONTROL`: a 512 × 26 control ROM holds one microword per instruction, addressed by mapping logic (opcode, sub-op field, IR[0]). A microword bit BR ANDed with the branch condition handles conditional branches, and two multiplexers route the register fields. The `MICRO` pin selects which unit drives the CPU. Both give identical signals, which the tests check on every instruction word, so the calculator works the same either way, even when the switch is flipped in every clock cycle. A microprogrammed unit is easier to change (edit a ROM word) but needs a ROM lookup; ours has no micro-PC because every instruction takes one cycle.
 
 **22. Name your addressing modes.**
 Register (ALU operands), immediate (LDI), direct (LD/ST/JMP/CALL/branches), register-indirect through SP (PUSH/POP/CALL/RET/interrupt), and implied (EI/DI/WAIT/HALT).
@@ -104,7 +104,7 @@ To avoid a lost wake-up. The program checks "is a key waiting?" with interrupts 
 **26. Interrupts vs polling: what does the BUSY counter show?**
 BUSY counts the cycles in which the CPU is not asleep.
 * Polling: the CPU loops on `STAT` all the time, so BUSY = every cycle (2020 of 2020 for `12 × 9 =`).
-* Interrupt build: the CPU sleeps in WAIT between keys, so BUSY only counts key processing (406 of 2020, about 20 %).
+* Interrupt build: the CPU sleeps in WAIT between keys, so BUSY only counts key processing (407 of 2020, about 20 %).
 
 The CPU could do other work, or save power, the rest of the time.
 
@@ -117,7 +117,48 @@ The given ISA can read the key code (IN), but IN also clears key-ready, and noth
 A Python generator (`tools/gen_circ.py`) describes each subcircuit as a netlist and writes the Logisim XML. Nets are connected with named tunnels. Port positions are measured by loading probe circuits into Logisim itself through its Java API, not guessed. The generator checks that every net has one driver and that the widths match. The file is then linted by Logisim's own loader: 0 problems.
 
 **29. How do you know the circuit is correct?**
-Every block was tested against an independent Python reference, exhaustively where possible (CLA8 131 072 vectors, Booth multiplier and CMP8 all 65 536 pairs, the control unit all 65 536 instruction words). Then the whole CPU was run headless in Logisim and compared, cycle by cycle, with our Python reference model (`sim.py`) on 26 signals. That covers 94 runs and 225 066 cycles, including all demos on the actual `main` circuit with its buttons pressed and its displays read. The `main` runs are repeated with every key held for 390 cycles, so a long click counts once. Finally, the demos were clicked by hand in the Logisim GUI. Any mismatch was treated as a bug and fixed, never by changing the test.
+Every block was tested against an independent Python reference, exhaustively where possible (CLA8 131 072 vectors, Booth multiplier and CMP8 all 65 536 pairs, the control unit all 65 536 instruction words). The FPU blocks were tested against an exact half-precision model (`fp16.py`), for example `FTOI` on every half-precision value. Then the whole CPU was run headless in Logisim and compared, cycle by cycle, with our Python reference model (`sim.py`) on 31 signals. That covers 137 runs and 333 166 cycles, including all demos on the actual `main` circuit with its buttons pressed and its displays read. The `main` runs are repeated with every key held for 390 cycles, so a long click counts once. Finally, the demos were clicked by hand in the Logisim GUI (report §9.5). Any mismatch was treated as a bug and fixed, never by changing the test.
 
 **30. What was the hardest bug?**
 `LD R5,[0x20]` returned the byte just stored at 0x21, and a POP returned 0. Logisim's RAM, by default, latches the read data on the clock edge, so a load saw the data from the previous cycle's address. Our design needs a combinational read during the execute phase. Setting the RAM's asynchronous-read attribute fixed it. The trace comparison pointed to the exact cycle and register.
+
+## Floating point
+
+**31. What is the floating-point format, and why half precision?**
+IEEE-754 binary16: 1 sign bit, 5 exponent bits (bias 15) and 10 fraction bits. A number is (−1)^s × 1.f × 2^(e−15); the leading 1 is not stored. We chose 16 bits because the CPU is 8-bit: a half is exactly two bytes, so the FPU's significand datapath is only 11 bits wide (the Booth multiplier is 11 × 11, the divider has 14 rows). Single precision would need 24-bit significands and four bytes per number, which is far more hardware for a calculator that shows 5 digits. The cost is precision: about 3 significant decimal digits, and the largest number is 65504.
+
+**32. Walk through 2.5 + 1.25 in the FPU.**
+2.5 = 1.01₂ × 2¹ (`0x4100`), 1.25 = 1.01₂ × 2⁰ (`0x3D00`). 2.5 is the larger, so no swap. The exponents differ by 1, so 1.25's significand is shifted one place right (to 0.101₂). Add: 1.01 + 0.101 = 1.111₂. The leading 1 is already in place, so no normalising shift, and the exponent stays 16. The guard, round and sticky bits are 0, so no rounding: `0x4380` = 1.111₂ × 2¹ = 3.75 (report §6.7).
+
+**33. What do the guard, round and sticky bits do?**
+They keep enough of the bits that fall off the end to round correctly. G is the first bit below the 11 we keep, R the next, and S (sticky) is the OR of every bit below that, including every bit shifted out while aligning the smaller operand. Round to nearest even is then `round up = G · (R + S + lsb)`: above half (G and R or S) rounds up; exactly half (G = 1, R = S = 0) rounds to the even neighbour. Without the sticky bit, a value just above half would look like an exact tie.
+
+**34. Why does 0.1 + 0.2 show 0.3 here, when many computers print 0.30000000000000004?**
+0.1 and 0.2 are not exact in binary here either: as halves they are 0.09998 and 0.19995, and the sum is 0.29980 (`0x34CC`; it was a tie, rounded to even). The difference is the display: the program shows only the digits that half precision holds (k = 3 digits after the point here), so round(0.29980 × 1000) = 300, and the trailing zeros are dropped: `0.3`. A double-precision print shows 17 digits, so the tiny error becomes visible.
+
+**35. Why does `1 2 3 4 5` show 12344?**
+Above 8192 a half can only hold multiples of 8 (11 significant bits). Entry does M = M × 10 + d in the FPU: 1234 × 10 = 12340 is a tie between 12336 and 12344 and rounds to the even 12336; 12336 + 5 = 12341 rounds to the nearest multiple of 8, 12344. 12345 itself is not a half-precision number.
+
+**36. How does FDIV work?**
+It is a restoring array divider: the shift–subtract loop of our software `div` routine, unrolled into 14 rows of hardware. Each row (`DIVROW`) subtracts the divisor's significand from its partial remainder with a 12-bit CLA subtractor. No borrow means quotient bit 1 and the difference is passed on; a borrow means bit 0 and a multiplexer passes the old remainder on (restore). 14 quotient bits give the 11 kept bits plus guard and round; a non-zero final remainder is the sticky bit. The exponent is eA − eB + 15, or one less when mA < mB (then the quotient is below 1 and needs one normalising shift). The sign is sA ⊕ sB.
+
+**37. What is double rounding? What was the 33.4 bug?**
+Rounding a value twice can give a different answer from rounding it once. `100 ÷ 3` is 33.34375 in half precision. The first display code multiplied by 10 in the FPU: 333.4375 is not a half and rounded to 333.5; the conversion to an integer then rounded 333.5 to the even 334, so the display showed `33.4`. The fix was a new block, `FTOI`, that computes round(|x| × 10^k) exactly: m × 5^k by shift-and-add (exact), then one shift with a sticky bit and one rounding. 333.4375 rounds to 333, so it shows `33.3`. The tests caught it because the expected displays were written from decimal arithmetic, not from the model.
+
+**38. Why flush to zero?**
+Subnormal numbers (exponent 0) need a different hidden bit and an extra normalising shift on input and on output. The display can show at most 4 digits after the point, so values below 2^−14 (about 0.00006) would show as 0 anyway. We treat exponent 0 as zero on input, and any result below the smallest normal becomes +0. It saves hardware and changes nothing the user can see.
+
+**39. How is the decimal point placed?**
+The program reads the result's exponent from FA's high byte and picks k, the digits after the point: the largest k ≤ 4 that keeps |x| × 10^k below 2048 (what 11 bits hold). It writes k into FB's low byte, and the FPU reads out the five decimal digits of round(|x| × 10^k) (`FTOI` then `BCD5`, double dabble). While the last digit is 0, k is lowered. Port 9 gets "point on, after digit k", a decoder lights that digit's point, and `LZBLANK` blanks the zeros in front.
+
+**40. How does the 8-bit CPU talk to a 16-bit FPU?**
+One byte at a time. `FLD x, Rs` writes register Rs into one of four bytes (FA.lo, FA.hi, FB.lo, FB.hi). `FRD Rd, x` reads FA.lo or FA.hi, or one decimal digit, back into a register through input 5 of the write-back multiplexer. `FOP` (FADD, FSUB, FMUL, FDIV, FCMP, ITOF, FMOV) needs no bus at all: the FPU works on FA and FB and writes FA (or FB). The CPU's flags come from the FPU for that instruction (`FLAGMUX`), so the usual branches work after it.
+
+**41. Why only two FPU registers?**
+It is an accumulator design: every operation is FA ← FA op FB, so the result is already where the next operation needs it. The program keeps the first operand in RAM (two bytes) while the second is typed. A third register (FR) was planned and dropped, because nothing needed it.
+
+**42. How do the CPU's branches use the FPU flags?**
+After FADD…FDIV, Z = "result is zero" and C = "exception" (overflow, x ÷ 0, an inf or NaN operand), so `BLT err` catches every error in one instruction. After FCMP, Z = equal, C = less, G = greater, exactly like CMP, so `BLT`, `BEQ` and `BGT` work unchanged. If an operand is NaN all three are 0 (unordered).
+
+**43. How is a binary number turned into decimal digits in hardware?**
+`BCD5` uses double dabble ("shift and add 3"): the 16 bits are shifted into five BCD digits, one bit per step, and before each shift every digit that is 5 or more gets 3 added. Then a digit that reaches 10 carries into the next digit instead of becoming 10–15. In hardware every step is a column of `ADD3` cells (33 in all), each a K-map-minimised 4-bit circuit. The integer programs do the same job in software by repeated subtraction (`dig3`).

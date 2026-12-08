@@ -82,7 +82,7 @@ def control(ir, fz=0, fc=0, fg=0):
 
 # ---------------------------------------------------------------- microprogrammed version
 # The CPU is single-cycle, so each instruction is one microinstruction: the control store
-# (MCONTROL's ROM, 512 x 24) is addressed by a mapping of the instruction word, and the
+# (MCONTROL's ROM, 512 x 26) is addressed by a mapping of the instruction word, and the
 # microword fields drive the control lines. Three small pieces of logic stay outside the ROM:
 # the register-field routing (WSEL = d or a, RSA = a or d), and the branch-condition test,
 # enabled by the microword's BR bit (PCSEL bit 0 |= BR AND condition).

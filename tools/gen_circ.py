@@ -367,7 +367,7 @@ CTRL_LINES = [("RW", 1), ("WSEL", 3), ("RSA", 3), ("RSB", 3), ("WB", 3), ("FW", 
               ("PCSEL", 2), ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1),
               ("CLRSLEEP", 1), ("SETHALT", 1), ("INOP", 1), ("OUTW", 1), ("FLDW", 1),
               ("FOPW", 1)]
-CTRL_WIDTH = sum(w for _, w in CTRL_LINES)     # 33 bits
+CTRL_WIDTH = sum(w for _, w in CTRL_LINES)     # 32 bits
 
 
 def ctrl_chunks(limit=32):
@@ -442,7 +442,7 @@ def CONTROL():
 
 
 def MCONTROL():
-    """Microprogrammed control unit: mapping logic -> control store ROM (512 x 24) ->
+    """Microprogrammed control unit: mapping logic -> control store ROM (512 x 26) ->
     microword fields. Outside the ROM: register-field routing and the branch-condition test
     (see tools/control_ref.py for the microword format; its contents are generated there)."""
     c = Circuit("MCONTROL")
@@ -542,8 +542,8 @@ def CPU(b):
     c.split("IR", [("FSEL", 3), (None, 13)], col=7)     # FLD byte / FOP operation / FRD select
     # ---- control
     # ---- control: hardwired (CONTROL) or microprogrammed (MCONTROL), chosen by UCODE.
-    # Both produce the same 33 control lines; they are packed into words (a Logisim bus is at
-    # most 32 bits wide: CW = the first 32 bits, CW2 = FOPW) and multiplexed.
+    # Both produce the same 21 control lines (32 bits); they are packed into words of at most
+    # 32 bits (Logisim's widest bus; today that is one word, CW) and multiplexed.
     chunks = ctrl_chunks()
     for unit, sfx in (("CONTROL", "_H"), ("MCONTROL", "_M")):
         c.sub(b[unit], {"IR": "IR", "FZ": "FZ", "FC": "FC", "FG": "FG",
