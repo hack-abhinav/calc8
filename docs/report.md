@@ -706,15 +706,15 @@ Each layer was checked on its own before the next was built on it:
 
 1. **Primitive geometry.** Port positions of every Logisim primitive used were measured by loading a probe circuit into Logisim itself through its Java API (`tools/harness/LogiHarness.java`), not guessed.
 2. **Static checks while generating.** Every net has exactly one driver and at least one reader, all ports on a net have the same bit width, no two nets share a point, labels follow Logisim's rules (§9.4). After generation, Logisim's own loader is used to lint the file for unconnected inputs, dangling wires and width conflicts: **0 problems**.
-3. **Block tests.** Test vectors are applied to each subcircuit headless, exhaustively where cheap. All expected values come from independent Python references (`sim.py`'s ALU, `qm.py`, `control_ref.py`), never from the circuit.
+3. **Block tests.** Test vectors are applied to each subcircuit headless, exhaustively where cheap. All expected values come from independent Python references (`sim.py`'s ALU, `qm.py`, `control_ref.py`, `fp16.py`), never from the circuit. The FPU blocks are tested against `fp16.py`, which computes each result exactly with fractions and rounds once. Its rounding is itself checked against Python's own half-precision packing (`struct` format `'e'`) on 20 000 random values; flush-to-zero is applied on top.
 4. **Cross-check with Logisim's own test-vector runner** (`Logisim-evolution -w`) on four circuits.
 5. **Sequential tests.** The SP counter in `TB_SP`, 250 random push/pop/hold cycles.
-6. **CPU integration (TESTBENCH).** The assembled ROM image and a scripted key sequence are loaded, the CPU runs headless, and **all 26 trace columns are compared with `sim.py` on every cycle**: PC, IR, R0–R7, Z, C, G, SP, IE, SLEEP, KR, P0–P6, BUSY, HALTED. This covers the two instruction-test programs, every acceptance demo in both builds, and the Phase 1 calculator.
-7. **Whole system (`main`)**, the circuit a user clicks. The POLL pin is set and the keypad Buttons are pressed (their state is set exactly as the Poke Tool sets it). The 26 columns are again compared on every cycle. In addition, on every cycle, every 7-segment display, status lamp, BUSY/PC hex digit and mode lamp is read at its input pins and must show what its port or signal holds. At the end, the decoded digits must read the expected answer.
+6. **CPU integration (TESTBENCH).** The assembled ROM image and a scripted key sequence are loaded, the CPU runs headless, and **all 31 trace columns are compared with `sim.py` on every cycle**: PC, IR, R0–R7, Z, C, G, SP, IE, SLEEP, KR, P0–P9, BUSY, HALTED and the FPU registers FA and FB. This covers the three instruction-test programs (`phase1_test`, `phase2_test`, `fpu_test`), every acceptance demo in both integer builds, the Phase 1 calculator and the floating-point calculator.
+7. **Whole system (`main`)**, the circuit a user clicks. The POLL and FP pins are set and the keypad Buttons are pressed (their state is set exactly as the Poke Tool sets it). The 31 columns are again compared on every cycle. In addition, on every cycle, every 7-segment display (with its decimal point and leading-zero blanking), status lamp, BUSY/PC hex digit, FA/FB hex digit and mode lamp is read at its input pins and must show what its port or signal holds. At the end, the decoded digits must read the expected answer.
 8. **The checks themselves were checked.** A deliberately broken copy of the circuit (the LESS and GREATER lamp labels swapped) must fail, and it does, at the first cycle where the `<` lamp should light.
-9. **Long key presses.** A person's click holds a Button down for many clock cycles. The 46 `main` runs are repeated with every key held for 390 cycles (keys are 400 cycles apart), and every trace must still equal the model. It does, so a held key is read once: the key-ready flip-flop is set by the rising edge of the key strobe, not by its level.
+9. **Long key presses.** A person's click holds a Button down for many clock cycles. The 67 `main` runs are repeated with every key held for 390 cycles (keys are 400 cycles apart), and every trace must still equal the model. It does, so a held key is read once: the key-ready flip-flop is set by the rising edge of the key strobe, not by its level.
 10. **By hand in the Logisim GUI** (§9.5): the demos were clicked with the mouse in Logisim-evolution itself.
-11. **Microprogrammed control.** `MCONTROL` is block-tested like `CONTROL`. All 94 integration traces are run again with the CPU on `MCONTROL`, and once more with the control unit switched in the middle of every cycle (§5.4).
+11. **Microprogrammed control.** `MCONTROL` is block-tested like `CONTROL`. All 137 integration traces are run again with the CPU on `MCONTROL`, and once more with the control unit switched in the middle of every cycle (§5.4).
 
 ### 9.2 Test summary
 
@@ -722,7 +722,7 @@ From `python3 tests/run_all.py --regen` (excerpt of the log; the comments in bra
 
 ```
 lint problems: 0
-Ran 41 tests in 1.803s
+Ran 62 tests in 2.879s
 OK
 CLA4: 512 vectors, 0 failed                [exhaustive]
 CLA8: 131072 vectors, 0 failed             [exhaustive: A, B, SUB]
@@ -736,56 +736,101 @@ BOOTH8: 65536 vectors, 0 failed            [exhaustive]
 ALU: 14611 vectors, 0 failed               [769 operand pairs x every operation]
 CONTROL: 94208 vectors, 0 failed           [all 65536 instruction words; branches x all flag values]
 MCONTROL: 94208 vectors, 0 failed          [the same vectors on the microprogrammed unit]
-KEYPAD: 18 vectors, 0 failed
+KEYPAD: 21 vectors, 0 failed               [17 keys incl. '.']
+ADD24: 6006 vectors, 0 failed              [FPU blocks from here on]
+AS16: 10072 vectors, 0 failed
+AS12: 10072 vectors, 0 failed
+CMP16: 6049 vectors, 0 failed
+PPROW11: 12288 vectors, 0 failed           [exhaustive]
+BOOTH11: 14169 vectors, 0 failed           [11 x 11-bit mantissa product]
+DIVROW: 10006 vectors, 0 failed
+FROUND: 12000 vectors, 0 failed
+FADDSUB: 45200 vectors, 0 failed           [edge cases + random + close pairs, add and subtract]
+FMUL: 29600 vectors, 0 failed
+FDIV: 10350 vectors, 0 failed              [a one-off run of 29600 vectors also passed]
+FCMP: 23276 vectors, 0 failed
+ITOF: 256 vectors, 0 failed                [exhaustive]
+FTOI: 333680 vectors, 0 failed             [every half x k = 0..4, samples for k = 5..7]
+ADD3: 16 vectors, 0 failed                 [exhaustive]
+BCD5: 65536 vectors, 0 failed              [exhaustive]
+LZBLANK: 6000 vectors, 0 failed
+FPU: 8000 vectors, 0 failed                [clocked: loads, every operation, reads, flags]
 TB_SP: 250 cycles, 0 mismatches
 official -w SEG7DEC: exit 0; Passed: 256, Failed: 0
 official -w CMP4: exit 0; Passed: 1024, Failed: 0
 official -w BREC: exit 0; Passed: 8, Failed: 0
 official -w CLA4: exit 0; Passed: 512, Failed: 0
 CIRCUIT BLOCK TESTS: PASS
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, 56s
-INTEGRATION: 46/46 traces identical to the model, 112120 cycles compared, keys held 390 cycles on main, 29s
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, microprogrammed control, 55s
-INTEGRATION: 94/94 traces identical to the model, 225066 cycles compared, control unit switched every cycle, 56s
+INTEGRATION: 137/137 traces identical to the model, 333166 cycles compared, 120s
+INTEGRATION: 67/67 traces identical to the model, 166140 cycles compared, keys held 390 cycles on main, 63s
+INTEGRATION: 137/137 traces identical to the model, 333166 cycles compared, microprogrammed control, 121s
+INTEGRATION: 137/137 traces identical to the model, 333166 cycles compared, control unit switched every cycle, 123s
 
 SUMMARY
-  PASS  ROM images (rom/*.txt)         3 programs assembled
+  PASS  ROM images (rom/*.txt)         4 programs assembled
   PASS  calc8.circ generated + lint    lint problems: 0
-  PASS  Python unit tests              41 tests, OK (2s)
-  PASS  Circuit block tests            13 subcircuits, 472532 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (73s)
-  PASS  Integration traces             94/94 traces identical, 225066 cycles compared (56s)
-  PASS  Long key presses (390 cycles)  46/46 main traces identical, 112120 cycles compared (29s)
-  PASS  Microprogrammed control        94/94 traces identical, 225066 cycles compared (55s)
-  PASS  MICRO switched every cycle     94/94 traces identical, 225066 cycles compared (56s)
+  PASS  Python unit tests              62 tests, OK (3s)
+  PASS  Circuit block tests            31 subcircuits, 1075111 vectors, 0 failed; Logisim -w: 4 circuits; SP counter: 250 cycles, 0 mismatches (286s)
+  PASS  Integration traces             137/137 traces identical, 333166 cycles compared (120s)
+  PASS  Long key presses (390 cycles)  67/67 main traces identical, 166140 cycles compared (64s)
+  PASS  Microprogrammed control        137/137 traces identical, 333166 cycles compared (121s)
+  PASS  MICRO switched every cycle     137/137 traces identical, 333166 cycles compared (123s)
 ALL TESTS PASS
 ```
 
-The 94 integration traces:
+The 137 integration traces:
 
 | Group | Runs | What |
 |---|---|---|
-| `phase1`, `phase2` | 2 | instruction tests: every ALU op and flag, LD/ST, branches taken and not taken, STAT/IN polling (Phase 1); MUL with overflow, nested CALL/RET, PUSH/POP, three key interrupts with RETI, WAIT, EI/DI (Phase 2) |
-| `int:*`, `poll:*` | 34 | every acceptance demo, both builds, on TESTBENCH |
+| `phase1`, `phase2`, `fpu` | 3 | instruction tests: every ALU op and flag, LD/ST, branches taken and not taken, STAT/IN polling (Phase 1); MUL with overflow, nested CALL/RET, PUSH/POP, three key interrupts with RETI, WAIT, EI/DI (Phase 2); every FPU instruction: FLD, FRD of bytes and decimal digits, every FOP with its flags, inf and NaN, overflow, and the flags switching back to the ALU (`fpu_test`) |
+| `int:*`, `poll:*` | 34 | every acceptance demo, both integer builds, on TESTBENCH |
 | `p1:*` | 12 | Phase 1 calculator on TESTBENCH |
-| `main:int:*`, `main:poll:*`, `main:p1:*` | 46 | the same demos on the `main` circuit, keypad buttons pressed, displays and lamps checked each cycle |
+| `fp:*` | 21 | floating-point calculator on TESTBENCH |
+| `main:int:*`, `main:poll:*`, `main:p1:*`, `main:fp:*` | 67 | the same demos on the `main` circuit, keypad buttons pressed, displays and lamps checked each cycle |
 
 ### 9.3 Acceptance demos
 
-All pass in `sim.py`, in the headless TESTBENCH run (identical traces), and on the `main` circuit with the Buttons pressed (identical traces, and the decoded displays shown here). The last column is the check by hand in the Logisim GUI (§9.5):
+All pass in `sim.py`, in the headless TESTBENCH run (identical traces), and on the `main` circuit with the Buttons pressed (identical traces, and the decoded displays shown here). The result display now has five digits with leading zeros blanked, so a result is shown right-aligned. The last column is the check by hand in the Logisim GUI (§9.5):
 
 | Demo | Keys | Result display | Remainder | Lamps | sim | TESTBENCH | main | GUI |
 |---|---|---|---|---|---|---|---|---|
 | 12 × 9 = 108 | `1 2 × 9 =` | `108` | | | ✔ | ✔ | ✔ | ✔ |
-| 100 ÷ 7 = 14 r 2 | `1 0 0 ÷ 7 =` | ` 14` | `  2` | | ✔ | ✔ | ✔ | ✔ |
+| 100 ÷ 7 = 14 r 2 | `1 0 0 ÷ 7 =` | `14` | `  2` | | ✔ | ✔ | ✔ | ✔ |
 | 200 + 100 → overflow | `2 0 0 + 1 0 0 =` | blank | | E | ✔ | ✔ | ✔ | ✔ |
-| 5 − 9 → −4 | `5 − 9 =` | `  4` | | − | ✔ | ✔ | ✔ | ✔ |
+| 5 − 9 → −4 | `5 − 9 =` | `4` | | − | ✔ | ✔ | ✔ | ✔ |
 | compare 37 vs 52 | `3 7 = 5 2 =` | blank | | < | ✔ | ✔ | ✔ | ✔ |
 | compare 44 vs 44 | `4 4 = 4 4 =` | blank | | = | ✔ | ✔ | ✔ | ✔ |
 | compare 52 vs 37 | `5 2 = 3 7 =` | blank | | > | ✔ | ✔ | ✔ | ✔ |
-| C clears | `1 2 × 9 = C` | `  0` | | | ✔ | ✔ | ✔ | ✔ |
+| C clears | `1 2 × 9 = C` | `0` | | | ✔ | ✔ | ✔ | ✔ |
 | BUSY: polling vs interrupt | any | | | | ✔ | ✔ | ✔ | ✔ |
 
 Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 254÷127 = 2 r 0, 253÷127 = 1 r 126 (three-digit remainder), 16×16 (E), 7−7 = 0, the 0–255 entry limit, and a new calculation straight after a result. Display images from headless runs: [12 × 9](img/main_12x9.png) (interrupt build), [5 − 9](img/main_5minus9_poll.png) (polling build).
+
+**Floating-point mode** (`FP` pin = 1, program `calc_fp.asm` in `ROM_FP`). The numbers are IEEE-754 half precision (1 sign, 5 exponent and 10 fraction bits, about 3 significant decimal digits); the expected displays were written from ordinary decimal arithmetic, not from the model. The decimal point is always shown in FP mode, and leading zeros are blanked. The GUI column is left empty until the FP demos are clicked by hand.
+
+| Demo | Keys | Result display | Lamps | sim | TESTBENCH | main | GUI |
+|---|---|---|---|---|---|---|---|
+| 2.5 + 1.25 | `2 . 5 + 1 . 2 5 =` | `3.75` | | ✔ | ✔ | ✔ | |
+| 1.5 × 2.5 | `1 . 5 × 2 . 5 =` | `3.75` | | ✔ | ✔ | ✔ | |
+| 7 ÷ 2 | `7 ÷ 2 =` | `3.5` | | ✔ | ✔ | ✔ | |
+| 1 ÷ 3 | `1 ÷ 3 =` | `0.333` | | ✔ | ✔ | ✔ | |
+| 100 ÷ 3 | `1 0 0 ÷ 3 =` | `33.3` | | ✔ | ✔ | ✔ | |
+| 22 ÷ 7 | `2 2 ÷ 7 =` | `3.14` | | ✔ | ✔ | ✔ | |
+| 0.1 + 0.2 | `0 . 1 + 0 . 2 =` | `0.3` | | ✔ | ✔ | ✔ | |
+| 1 − 2.5 | `1 − 2 . 5 =` | `1.5` | − | ✔ | ✔ | ✔ | |
+| 2 + 2 | `2 + 2 =` | `4.` | | ✔ | ✔ | ✔ | |
+| 0.5 − 0.5 | `0 . 5 − 0 . 5 =` | `0.` | | ✔ | ✔ | ✔ | |
+| 200 × 300 | `2 0 0 × 3 0 0 =` | `60000.` | | ✔ | ✔ | ✔ | |
+| 30000 × 3 → overflow | `3 0 0 0 0 × 3 =` | blank | E | ✔ | ✔ | ✔ | |
+| 5 ÷ 0 | `5 ÷ 0 =` | blank | E | ✔ | ✔ | ✔ | |
+| compare 3.5 vs 2 | `3 . 5 = 2 =` | blank | > | ✔ | ✔ | ✔ | |
+| compare 2 vs 2.0 | `2 = 2 . 0 =` | blank | = | ✔ | ✔ | ✔ | |
+| compare 0.5 vs .75 | `0 . 5 = . 7 5 =` | blank | < | ✔ | ✔ | ✔ | |
+| entry with a point | `1 2 . 3 4` | `12.34` | | ✔ | ✔ | ✔ | |
+| a fifth digit after the point is ignored | `0 . 0 0 0 1 2` | `0.0001` | | ✔ | ✔ | ✔ | |
+| 12345 is not a half-precision number | `1 2 3 4 5` | `12344.` | | ✔ | ✔ | ✔ | |
+| C clears | `1 2 . 3 4 C` | `0.` | | ✔ | ✔ | ✔ | |
+| new calculation after a result | `1 . 5 × 2 . 5 = 4` | `4.` | | ✔ | ✔ | ✔ | |
 
 ### 9.4 Bugs found by the tests (and fixed in the circuit, not in the tests)
 
@@ -796,8 +841,11 @@ Each is checked in both builds. Extra cases: 25+17, ÷0 (E), 255÷16 = 15 r 15, 
 | GUI removed the labels `Clock` and `RAM` with a warning | a label may not equal a component name (case-insensitive) | renamed (SYSCLK, DATARAM); the generator now checks every label against all Logisim tool and circuit names |
 | A pin label `d` clashed with `D` | labels are unique case-insensitively | renamed |
 | Two display wires touched | routing | each segment wire has its own track; the generator rejects shared points |
+| `1 0 0 ÷ 3 =` showed `33.4` instead of `33.3` | the display path rounded twice: 100 ÷ 3 is 33.34375 in half precision; FMUL by 10 rounded 333.4375 to 333.5, and the conversion to an integer rounded 333.5 to the even 334 | `FTOI` computes round(\|FA\| × 10^k) exactly (mantissa × 5^k with shift-and-add, then one shift with a sticky bit), so there is a single rounding. The `FTOI` block test covers every half-precision value with k = 0–4, the values the display uses |
 
 ### 9.5 Check by hand in the Logisim GUI
+
+These checks were made before the floating-point extension, when the result display had three digits; the FP demos have not yet been clicked by hand.
 
 `calc8.circ` was opened in the Logisim-evolution 5.1.0 GUI on macOS, and the keys were clicked with the mouse, following `docs/demo.md`: Auto-Tick Frequency 4.0 kHz, Auto-Tick Enabled, Poke Tool. The file opened with no dialog or warning. Before any key, the result showed `0` and the interrupts-enabled and WAIT lamps were on.
 

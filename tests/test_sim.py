@@ -133,8 +133,22 @@ class Control(unittest.TestCase):
 
 class IO(unittest.TestCase):
     def test_out_ports(self):
-        c = run("LDI R1,#9\nOUT 0,R1\nOUT 6,R1\nHALT")
-        self.assertEqual((c.ports[0], c.ports[6]), (9, 9))
+        c = run("LDI R1,#9\nOUT 0,R1\nOUT 6,R1\nOUT 9,R1\nHALT")
+        self.assertEqual((c.ports[0], c.ports[6], c.ports[9]), (9, 9, 9))
+
+    def test_result_display(self):
+        """Five result digits (ports 8 7 0 1 2), leading zeros blanked, decimal point
+        from port 9; a zero left of the point and the last digit stay lit."""
+        ports = [0] * 10
+        for p, v in zip(sim.RESULT_PORTS, (0, 0, 3, 7, 5)):
+            ports[p] = v
+        self.assertEqual("".join(c for c, _ in sim.result_digits(ports)), "  375")
+        ports[9] = 8 | 2
+        self.assertEqual([dp for _, dp in sim.result_digits(ports)], [0, 0, 1, 0, 0])
+        ports[0] = 0                         # 0.75: the digit with the point is not blanked
+        self.assertEqual("".join(c for c, _ in sim.result_digits(ports)), "  075")
+        ports[0], ports[9] = 0x80, 0         # bit 7 blanks a digit
+        self.assertEqual("".join(c for c, _ in sim.result_digits(ports)), "   75")
 
     def test_key_visible_in_same_cycle_and_in_clears(self):
         # key arrives in cycle 2; STAT in cycle 2 sees it; IN in cycle 3 reads it and clears
@@ -202,12 +216,64 @@ class IO(unittest.TestCase):
         self.assertEqual((c.R[1], c.R[3]), (6, 1))
 
 
+class FPU(unittest.TestCase):
+    """FLD / FRD / FOP (the floating-point unit, IEEE half precision)."""
+    LOAD = "LDI R0,#{lo}\nFLD {x},R0\nLDI R0,#{hi}\nFLD {y},R0\n"
+
+    def fpu(self, a, b, body):
+        src = (self.LOAD.format(lo=a & 0xFF, hi=a >> 8, x=0, y=1) +
+               self.LOAD.format(lo=b & 0xFF, hi=b >> 8, x=2, y=3) + body + "\nHALT")
+        return run(src)
+
+    def test_fld_frd_bytes(self):
+        c = self.fpu(0x1234, 0xABCD, "FRD R1,0\nFRD R2,1")
+        self.assertEqual((c.fa, c.fb, c.R[1], c.R[2]), (0x1234, 0xABCD, 0x34, 0x12))
+
+    def test_arithmetic_and_flags(self):
+        one, two, three = 0x3C00, 0x4000, 0x4200
+        c = self.fpu(one, two, "FADD")
+        self.assertEqual((c.fa, c.fb, c.Z, c.C, c.G), (three, two, 0, 0, 0))
+        c = self.fpu(two, two, "FSUB")
+        self.assertEqual((c.fa, c.Z, c.C), (0, 1, 0))
+        c = self.fpu(three, two, "FMUL")
+        self.assertEqual(c.fa, 0x4600)                       # 6.0
+        c = self.fpu(one, three, "FDIV")
+        self.assertEqual(c.fa, 0x3555)                       # 0.33325
+        c = self.fpu(one, 0, "FDIV")
+        self.assertEqual((c.fa, c.Z, c.C), (0x7C00, 0, 1))   # divide by zero: inf, C
+        c = self.fpu(0x7BFF, 0x7BFF, "FADD")
+        self.assertEqual((c.fa, c.C), (0x7C00, 1))           # overflow
+
+    def test_compare(self):
+        for a, b, flags in ((0x3C00, 0x4000, (0, 1, 0)), (0x4000, 0x3C00, (0, 0, 1)),
+                            (0x8000, 0x0000, (1, 0, 0)), (0xC000, 0x3C00, (0, 1, 0)),
+                            (0x7E00, 0x3C00, (0, 0, 0))):
+            c = self.fpu(a, b, "FCMP")
+            self.assertEqual((c.Z, c.C, c.G), flags, f"{a:04x} {b:04x}")
+            self.assertEqual((c.fa, c.fb), (a, b))           # FCMP changes no register
+
+    def test_itof_fmov(self):
+        c = self.fpu(0x4200, 200, "ITOF")
+        self.assertEqual(c.fb, 0x5A40)                       # 200.0
+        c = self.fpu(0x4200, 0, "FMOV")
+        self.assertEqual(c.fb, 0x4200)
+
+    def test_frd_digits(self):
+        # 3.75 with k = 2 digits after the point: 375 -> digits 5 7 3 0 0
+        c = self.fpu(0x4380, 2, "\n".join(f"FRD R{i + 1},{i + 2}" for i in range(5)))
+        self.assertEqual(c.R[1:6], [5, 7, 3, 0, 0])
+        # 1/3 with k = 3: round(333.25) = 333
+        c = self.fpu(0x3555, 3, "FRD R1,2\nFRD R2,3\nFRD R3,4\nFRD R4,5")
+        self.assertEqual(c.R[1:5], [3, 3, 3, 0])
+
+
 class KeyRom(unittest.TestCase):
     def test_key_rom_image(self):
         img = sim.key_rom_image({3: 0xC})
         vals = img.split()[2:]
-        self.assertEqual(int(vals[4], 16), 0x1C)  # cycle 3 -> address 4
-        self.assertEqual(sum(int(v, 16) for v in vals), 0x1C)
+        self.assertEqual(int(vals[4], 16), 0x2C)  # cycle 3 -> address 4, strobe = bit 5
+        self.assertEqual(sum(int(v, 16) for v in vals), 0x2C)
+        self.assertEqual(sim.key_rom_image({0: 0x10}).split()[3], "30")   # '.' = code 16
 
 
 if __name__ == "__main__":

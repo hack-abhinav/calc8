@@ -35,6 +35,9 @@ REG3 = ("ADD", "SUB", "AND", "OR", "XOR", "MUL")
 ALU_OPC = {"ADD": 0x4, "SUB": 0x5, "AND": 0x6, "OR": 0x7, "XOR": 0x8, "MUL": 0xA}
 UNARY_F = {"NOT": 0, "SHL": 1, "SHR": 2, "MOV": 3}
 BRANCH_C = {"BEQ": 0, "BNE": 1, "BLT": 2, "BGE": 3, "BGT": 4}
+# FPU operations (F 0 5 op): FA <- FA op FB for 0..3, flags only for FCMP,
+# ITOF: FB <- float(FB.lo), FMOV: FB <- FA
+FOPS = {"FADD": 0, "FSUB": 1, "FMUL": 2, "FDIV": 3, "FCMP": 4, "ITOF": 5, "FMOV": 6}
 NOARG = {
     "NOP": 0x0000,
     "RET": 0xE100,
@@ -390,10 +393,25 @@ class Assembler:
             return 0xF020 | parse_reg(ops[0], line) << 8
         if m == "OUT":
             self.need(ops, 2, line, m)
-            p = self.value(ops[0], line, bits=3, what="port")
-            if p > 7:
-                raise AsmError(f"{line.where()}: port must be 0..7")
+            p = self.value(ops[0], line, bits=4, what="port")
+            if p > 9:
+                raise AsmError(f"{line.where()}: port must be 0..9")
             return 0xF010 | parse_reg(ops[1], line) << 8 | p
+        if m == "FLD":       # FLD x, Rs   x = 0 FA.lo, 1 FA.hi, 2 FB.lo, 3 FB.hi
+            self.need(ops, 2, line, m)
+            x = self.value(ops[0], line, bits=2, what="FPU byte")
+            if x > 3:
+                raise AsmError(f"{line.where()}: FLD byte must be 0..3")
+            return 0xF030 | parse_reg(ops[1], line) << 8 | x
+        if m == "FRD":       # FRD Rd, x   x = 0 FA.lo, 1 FA.hi, 2..6 decimal digit 0..4
+            self.need(ops, 2, line, m)
+            x = self.value(ops[1], line, bits=3, what="FPU read select")
+            if x > 6:
+                raise AsmError(f"{line.where()}: FRD select must be 0..6")
+            return 0xF040 | parse_reg(ops[0], line) << 8 | x
+        if m in FOPS:
+            self.need(ops, 0, line, m)
+            return 0xF050 | FOPS[m]
         raise AsmError(f"{line.where()}: unknown mnemonic '{m}'")
 
     # ------------------------------------------------------------ output

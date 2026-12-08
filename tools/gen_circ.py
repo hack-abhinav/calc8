@@ -4,8 +4,9 @@
     python3 tools/gen_circ.py            writes calc8.circ (and builds the Java harness if needed)
 
 One function per subcircuit. Gate-level blocks (taught parts): CLA4, CLA8, ADD16, CMP4, CMP8,
-SEG7DEC, BREC, PPROW, BOOTH8, SPCOUNTER, KEYLATCH. Built-in parts are used for the register
-file, multiplexers, decoders, ROM/RAM, PC register and counters.
+SEG7DEC, BREC, PPROW, BOOTH8, SPCOUNTER, KEYLATCH, and the floating-point unit FPU with its
+blocks (tools/gen_fpu.py). Built-in parts are used for the register file, multiplexers,
+decoders, ROM/RAM, PC register and counters.
 
 Clocking (two-phase, one instruction per clock):
   CLK rising  (fetch):   IR <- ROM[PC] / INT word / NOP,   STALL flip-flop
@@ -22,11 +23,13 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import asm  # noqa: E402
 import control_ref  # noqa: E402
+import gen_fpu  # noqa: E402
 import qm  # noqa: E402
 from circlib import (BUILD, JAR, Circuit, GenError, Geometry, project_xml,  # noqa: E402
                      rom_contents, run_harness)
 
 INT_WORD = 0xE7F0
+RESULT_PORTS = (8, 7, 0, 1, 2)   # result digits 4..0 (most significant first), sim.RESULT_PORTS
 
 
 # ============================================================================ arithmetic
@@ -173,18 +176,19 @@ def BREC():
     return c
 
 
-def PPROW():
-    """One Booth partial product row: V = (ONE ? X : TWO ? 2X : 0) xor NEG  (10 bits)."""
-    c = Circuit("PPROW")
-    c.inp("X", 8)
+def PPROW(n=8, name="PPROW"):
+    """One Booth partial product row: V = (ONE ? X : TWO ? 2X : 0) xor NEG  (n + 2 bits).
+    n = 8 for BOOTH8; n = 11 (PPROW11) for the FPU's significand multiplier."""
+    c = Circuit(name)
+    c.inp("X", n)
     c.inp("ONE")
     c.inp("TWO")
     c.inp("NEG")
-    c.out("V", 10)
-    c.bits("X", "X", 8)
-    for j in range(9):
+    c.out("V", n + 2)
+    c.bits("X", "X", n)
+    for j in range(n + 1):
         terms = []
-        if j <= 7:
+        if j <= n - 1:
             c.gate("AND", ["ONE", f"X{j}"], f"A{j}", col=1)
             terms.append(f"A{j}")
         if j >= 1:
@@ -194,7 +198,7 @@ def PPROW():
         if len(terms) > 1:
             c.gate("OR", terms, m, col=2)
         c.gate("XOR", [m, "NEG"], f"V{j}", col=3)
-    c.merge("V", [f"V{j}" for j in range(9)] + ["NEG"], col=4)   # bit 9 = sign = NEG
+    c.merge("V", [f"V{j}" for j in range(n + 1)] + ["NEG"], col=4)   # top bit = sign = NEG
     return c
 
 
@@ -272,16 +276,16 @@ def KEYLATCH():
     sets KR; CLR (from the IN instruction) clears KR asynchronously. The three buffers delay
     the strobe so the code is stable when it is clocked in."""
     c = Circuit("KEYLATCH")
-    c.inp("KEY", 4)
+    c.inp("KEY", 5)
     c.inp("KSTB")
     c.inp("CLR")
-    c.out("KEYCODE", 4)
+    c.out("KEYCODE", 5)
     c.out("KR")
     c.gate("BUF", "KSTB", "KD1", col=1)
     c.gate("BUF", "KD1", "KD2", col=2)
     c.gate("BUF", "KD2", "KCLK", col=3)
     c.add("Register", {"D": "KEY", "CLK": "KCLK", "EN": 1, "CLR": 0, "Q": "KEYCODE"}, col=4,
-          width=4, label="KEYREG")
+          width=5, label="KEYREG")
     c.add("D Flip-Flop", {"D": 1, "CLK": "KCLK", "CLR": "CLR", "PRE": 0, "Q": "KR"}, col=4,
           label="KRFF")
     return c
@@ -361,8 +365,21 @@ def ALU(cla8, booth8, cmp8):
 CTRL_LINES = [("RW", 1), ("WSEL", 3), ("RSA", 3), ("RSB", 3), ("WB", 3), ("FW", 1),
               ("MW", 1), ("MADDR", 2), ("MDATA", 2), ("SPEN", 1), ("SPPUSH", 1),
               ("PCSEL", 2), ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1),
-              ("CLRSLEEP", 1), ("SETHALT", 1), ("INOP", 1), ("OUTW", 1)]
-CTRL_WIDTH = sum(w for _, w in CTRL_LINES)     # 31 bits
+              ("CLRSLEEP", 1), ("SETHALT", 1), ("INOP", 1), ("OUTW", 1), ("FLDW", 1),
+              ("FOPW", 1)]
+CTRL_WIDTH = sum(w for _, w in CTRL_LINES)     # 33 bits
+
+
+def ctrl_chunks(limit=32):
+    """CTRL_LINES cut into groups of at most 32 bits (Logisim's widest bus)."""
+    chunks, cur, w = [], [], 0
+    for name, width in CTRL_LINES:
+        if w + width > limit:
+            chunks.append(cur)
+            cur, w = [], 0
+        cur.append((name, width))
+        w += width
+    return chunks + [cur]
 
 
 def CONTROL():
@@ -373,7 +390,7 @@ def CONTROL():
     c.inp("FC")
     c.inp("FG")
     for name, w in CTRL_LINES:
-        net = {"CLRSLEEP": "E7", "INOP": "F0", "OUTW": "F1"}.get(name)
+        net = {"CLRSLEEP": "E7", "INOP": "F0", "OUTW": "F1", "FLDW": "F3", "FOPW": "F5"}.get(name)
         c.out(name, w, net=net)
     # IR fields: d = IR[10:8], a = IR[6:4], b = IR[2:0], opcode = IR[15:12], n1 = IR[7:4]
     c.split("IR", [("RSB", 3), (None, 1), ("FA", 3), (None, 1), ("FD", 3), (None, 1),
@@ -386,7 +403,8 @@ def CONTROL():
     de.update({f"o{i}": f"E{i}" for i in range(8)})
     c.add("Decoder", de, col=2, select=3, label="EDEC")
     c.add("Decoder", {"sel": "N1", "en": "D15", "o0": "F0", "o1": "F1", "o2": "F2",
-                      "o15": "F15"}, col=2, select=4, label="FDEC")
+                      "o3": "F3", "o4": "F4", "o5": "F5", "o15": "F15"}, col=2, select=4,
+          label="FDEC")
     # branch condition: d = 0 BEQ, 1 BNE, 2 BLT, 3 BGE, 4 BGT
     nfz = c.inv("FZ", col=1)
     nfc = c.inv("FC", col=1)
@@ -395,16 +413,17 @@ def CONTROL():
           col=3, select=3, width=1, label="CONDMUX")
     c.gate("AND", ["D13", "COND"], "TAKEN", col=4)
     c.gate("OR", [f"D{k}" for k in range(4, 11)], "ALUW", col=4)          # ALU ops except CMP
-    c.gate("OR", ["D1", "D2", "ALUW", "E4", "F0", "F2"], "RW", col=5)
-    c.gate("OR", ["ALUW", "D11"], "FW", col=5)
+    c.gate("OR", ["D1", "D2", "ALUW", "E4", "F0", "F2", "F4"], "RW", col=5)
+    c.gate("OR", ["ALUW", "D11", "F5"], "FW", col=5)                     # FOP writes FPU flags
     c.add("Multiplexer", {"in0": "FD", "in1": "FA", "sel": "E4", "out": "WSEL"}, col=5,
           select=1, width=3)                                              # POP: d in IR[6:4]
-    c.gate("OR", ["D3", "F1"], "SRCD", col=5)                             # ST / OUT read Rs=d
+    c.gate("OR", ["D3", "F1", "F3"], "SRCD", col=5)                       # ST OUT FLD read Rs=d
     c.add("Multiplexer", {"in0": "FA", "in1": "FD", "sel": "SRCD", "out": "RSA"}, col=6,
           select=1, width=3)
-    c.gate("OR", ["D1", "F0"], "WB0", col=5)
+    c.gate("OR", ["D1", "F0", "F4"], "WB0", col=5)
     c.gate("OR", ["D2", "E4", "F0"], "WB1", col=5)
-    c.merge("WB", ["WB0", "WB1", "F2"], col=6)          # 0 ALU 1 imm 2 RAM 3 key 4 status
+    c.gate("OR", ["F2", "F4"], "WB2", col=5)
+    c.merge("WB", ["WB0", "WB1", "WB2"], col=6)   # 0 ALU 1 imm 2 RAM 3 key 4 status 5 FPU
     c.gate("OR", ["D3", "E0", "E3", "E7"], "MW", col=5)
     c.gate("OR", ["E0", "E3", "E7"], "SPPUSH", col=5)   # CALL PUSH INT: address SP
     c.gate("OR", ["E1", "E2", "E4"], "POPOP", col=5)    # RET RETI POP: address SP+1
@@ -465,18 +484,21 @@ def MCONTROL():
     return c
 
 
+NPORTS = 10   # output ports 0..9 (sim.NPORTS)
+
+
 def IOPORTS():
     c = Circuit("IOPORTS")
     c.inp("D", 8)
-    c.inp("P", 3)
+    c.inp("P", 4)
     c.inp("WE")
     c.inp("CLK")
-    for i in range(7):
+    for i in range(NPORTS):
         c.out(f"P{i}", 8)
     dec = {"sel": "P", "en": "WE"}
-    dec.update({f"o{i}": f"E{i}" for i in range(7)})
-    c.add("Decoder", dec, col=1, select=3, label="PORTDEC")
-    for i in range(7):
+    dec.update({f"o{i}": f"E{i}" for i in range(NPORTS)})
+    c.add("Decoder", dec, col=1, select=4, label="PORTDEC")
+    for i in range(NPORTS):
         c.add("Register", {"D": "D", "CLK": "CLK", "EN": f"E{i}", "CLR": 0, "Q": f"P{i}"},
               col=2, width=8, label=f"PORT{i}")
     return c
@@ -486,12 +508,14 @@ def CPU(b):
     c = Circuit("CPU")
     c.inp("CLK")
     c.inp("ROMD", 16)
-    c.inp("KEY", 4)
+    c.inp("KEY", 5)
     c.inp("KSTB")
     c.inp("UCODE")
     c.out("PC", 8)
-    for i in range(7):
+    for i in range(NPORTS):
         c.out(f"P{i}", 8)
+    c.out("FA", 16)
+    c.out("FB", 16)
     c.out("BUSY", 16)
     c.out("HALTED")
     c.out("SLEEP")
@@ -514,23 +538,36 @@ def CPU(b):
                           "NQ": "NSTALL"}, col=6, label="STALLFF")
     c.split("IR", [("IMM8", 8), (None, 4), ("OPC", 4)], col=7)
     c.split("IR", [("FUNC", 2), (None, 14)], col=7)
-    c.split("IR", [("PSEL", 3), (None, 13)], col=7)
+    c.split("IR", [("PSEL", 4), (None, 12)], col=7)     # OUT port number
+    c.split("IR", [("FSEL", 3), (None, 13)], col=7)     # FLD byte / FOP operation / FRD select
     # ---- control
     # ---- control: hardwired (CONTROL) or microprogrammed (MCONTROL), chosen by UCODE.
-    # Both produce the same 31 control lines; they are packed into a word and multiplexed.
+    # Both produce the same 33 control lines; they are packed into words (a Logisim bus is at
+    # most 32 bits wide: CW = the first 32 bits, CW2 = FOPW) and multiplexed.
+    chunks = ctrl_chunks()
     for unit, sfx in (("CONTROL", "_H"), ("MCONTROL", "_M")):
         c.sub(b[unit], {"IR": "IR", "FZ": "FZ", "FC": "FC", "FG": "FG",
                         **{k: k + sfx for k, _ in CTRL_LINES}}, col=8)
-        c.split("CW" + sfx, [(k + sfx, w) for k, w in CTRL_LINES], col=9)
-    c.add("Multiplexer", {"in0": "CW_H", "in1": "CW_M", "sel": "UCODE", "out": "CW"}, col=10,
-          select=1, width=CTRL_WIDTH, label="CTRLSEL")
-    c.split("CW", CTRL_LINES, col=11)
+        for j, chunk in enumerate(chunks):
+            c.split(f"CW{j + 1 if j else ''}{sfx}", [(k + sfx, w) for k, w in chunk], col=9)
+    for j, chunk in enumerate(chunks):
+        cw = f"CW{j + 1 if j else ''}"
+        c.add("Multiplexer", {"in0": cw + "_H", "in1": cw + "_M", "sel": "UCODE", "out": cw},
+              col=10, select=1, width=sum(w for _, w in chunk),
+              label=f"CTRLSEL{j + 1 if j else ''}")
+        c.split(cw, chunk, col=11)
     # ---- datapath
     c.sub(b["REGFILE"], {"WD": "WBV", "WS": "WSEL", "WE": "RW", "RAS": "RSA", "RBS": "RSB",
                          "CLK": "NCLK", "RA": "RA", "RB": "RB"}, col=9)
     c.sub(b["ALU"], {"A": "RA", "B": "RB", "OP": "OPC", "F": "FUNC", "Y": "ALUY", "ZF": "ZF",
                      "CF": "CF", "GF": "GF"}, col=9)
-    c.merge("FLAGD", ["ZF", "CF", "GF"], col=10)
+    c.sub(b["FPU"], {"D": "RA", "SEL": "FSEL", "FLDW": "FLDW", "FOPW": "FOPW", "CLK": "NCLK",
+                     "FA": "FA", "FB": "FB", "FRB": "FRB", "ZF": "FPZ", "CF": "FPC",
+                     "GF": "FPG"}, col=9)
+    c.merge("FLAGA", ["ZF", "CF", "GF"], col=10)        # ALU flags
+    c.merge("FLAGP", ["FPZ", "FPC", "FPG"], col=10)     # FPU flags (FOP)
+    c.add("Multiplexer", {"in0": "FLAGA", "in1": "FLAGP", "sel": "FOPW", "out": "FLAGD"},
+          col=10, select=1, width=3, label="FLAGMUX")
     c.add("Register", {"D": "FLAGD", "CLK": "NCLK", "EN": "FW", "CLR": 0, "Q": "FLAGQ"},
           col=11, width=3, label="FLAGS")
     c.split("FLAGQ", [("FZ", 1), ("FC", 1), ("FG", 1)], col=12)
@@ -552,12 +589,12 @@ def CPU(b):
     c.gate("AND", ["INOP", "NCLK"], "CLRKR", col=14)
     c.sub(b["KEYLATCH"], {"KEY": "KEY", "KSTB": "KSTB", "CLR": "CLRKR", "KEYCODE": "KEYCODE",
                           "KR": "KR"}, col=15)
-    c.add("Bit Extender", {"in": "KEYCODE", "out": "KEY8"}, col=16, in_width=4, out_width=8,
+    c.add("Bit Extender", {"in": "KEYCODE", "out": "KEY8"}, col=16, in_width=5, out_width=8,
           type="zero")
     c.add("Bit Extender", {"in": "KR", "out": "KR8"}, col=16, in_width=1, out_width=8,
           type="zero")
     c.add("Multiplexer", {"in0": "ALUY", "in1": "IMM8", "in2": "RAMOUT", "in3": "KEY8",
-                          "in4": "KR8", "in5": 0, "in6": 0, "in7": 0, "sel": "WB",
+                          "in4": "KR8", "in5": "FRB", "in6": 0, "in7": 0, "sel": "WB",
                           "out": "WBV"}, col=17, select=3, width=8, label="WBMUX")
     # ---- interrupt enable, sleep (WAIT) and halt flip-flops
     for q, j, k in (("IE", "SETIE", "CLRIE"), ("SLEEP", "SETSLEEP", "CLRSLEEP"),
@@ -565,21 +602,24 @@ def CPU(b):
         c.add("J-K Flip-Flop", {"J": j, "K": k, "CLK": "NCLK", "CLR": 0, "PRE": 0, "Q": q},
               col=17, label=f"{q}FF")
     c.sub(b["IOPORTS"], {"D": "RA", "P": "PSEL", "WE": "OUTW", "CLK": "NCLK",
-                         **{f"P{i}": f"P{i}" for i in range(7)}}, col=18)
+                         **{f"P{i}": f"P{i}" for i in range(NPORTS)}}, col=18)
     c.add("Counter", {"D": 0, "CLK": "NCLK", "CLR": 0, "LD": 0, "UD": 1, "EN": "NSTALL",
                       "Q": "BUSY"}, col=18, width=16, max="0xffff", label="BUSYCTR")
     return c
 
 
+NKEYS = 17    # key codes 0..15 and 16 = '.'
+
+
 def KEYPAD():
     c = Circuit("KEYPAD")
-    for i in range(16):
+    for i in range(NKEYS):
         c.inp(f"K{i}")
-    c.out("KEY", 4)
+    c.out("KEY", 5)
     c.out("KSTB")
-    pe = {f"in{i}": f"K{i}" for i in range(16)}
+    pe = {f"in{i}": (f"K{i}" if i < NKEYS else 0) for i in range(32)}
     pe.update({"ein": 1, "out": "KEY", "gs": "KSTB"})
-    c.add("Priority Encoder", pe, col=1, select=4, label="KEYENC")
+    c.add("Priority Encoder", pe, col=1, select=5, label="KEYENC")
     return c
 
 
@@ -589,13 +629,15 @@ KEY_LAYOUT = [  # (label shown, key code) row by row, like a calculator
     [("4", 4), ("5", 5), ("6", 6), ("x", 0xC)],
     [("1", 1), ("2", 2), ("3", 3), ("-", 0xB)],
     [("C", 0xF), ("0", 0), ("=", 0xE), ("+", 0xA)],
+    [None, (".", 0x10)],
 ]
 
 
-def place_digit(c, seg7dec, port, ox, oy, label):
-    """One display digit: SEG7DEC (outputs at x = ox) and a 7-segment display to its right."""
+def place_digit(c, seg7dec, port, ox, oy, label, dp=0):
+    """One display digit: SEG7DEC (outputs at x = ox) and a 7-segment display to its right.
+    dp: the net lighting its decimal point (0 = never lit)."""
     dec = c.sub(seg7dec, {"PV": port}, pos=(ox, oy))
-    disp = c.add("7-Segment Display", {"dp": 0}, pos=(ox + 100, oy), label=label,
+    disp = c.add("7-Segment Display", {"dp": dp}, pos=(ox + 100, oy), label=label,
                  labelvisible="false")
     return dec, disp
 
@@ -627,56 +669,71 @@ def MAIN(b, roms):
     bold = lambda n: "SansSerif bold %d" % n  # noqa: E731
     c.text(700, 40, "CALC-8  -  a calculator running on an 8-bit CPU", font=bold(22))
     c.text(700, 66, "Run: Simulate > Auto-Tick Frequency 1 kHz or more, Simulate > Auto-Tick Enabled; "
-                    "click the keys with the Poke Tool (hand). Program: POLL pin's 'Reset value' "
-                    "0 = interrupt, 1 = polling, then Simulate > Reset Simulation.")
+                    "click the keys with the Poke Tool (hand). Program: set the 'Reset value' of "
+                    "the POLL and FP pins, then Simulate > Reset Simulation.")
     # ---- keypad (left edge)
     c.text(215, 110, "KEYPAD", font=bold(16))
     for r, row in enumerate(KEY_LAYOUT):
-        for col, (lab, code) in enumerate(row):
+        for col, key in enumerate(row):
+            if key is None:
+                continue
+            lab, code = key
             x, y = 80 + 90 * col, 150 + 60 * r
             c.add("Button", {"out": f"K{code}"}, pos=(x, y), label=f"KEY_{code:X}",
                   labelvisible="false")
             c.text(x - 10, y - 16, lab, font=bold(16))
-    c.sub(b["KEYPAD"], {**{f"K{i}": f"K{i}" for i in range(16)}, "KEY": "KEY",
-                        "KSTB": "KSTB"}, pos=(330, 420))
-    c.text(280, 400, "priority encoder", font="SansSerif plain 12")
-    # ---- clock, mode pin, CPU
+    c.sub(b["KEYPAD"], {**{f"K{i}": f"K{i}" for i in range(NKEYS)}, "KEY": "KEY",
+                        "KSTB": "KSTB"}, pos=(330, 480))
+    c.text(280, 460, "priority encoder", font="SansSerif plain 12")
+    # ---- clock, mode pins, CPU
     c.add("Clock", {"out": "CLK"}, pos=(560, 150), label="SYSCLK")
     c.inp("POLL", 1, pos=(510, 225))
     c.inp("MICRO", 1, pos=(510, 270))
+    c.inp("FP", 1, pos=(510, 315))
     for k, line in enumerate(["POLL: 0 = interrupt program, 1 = polling program",
-                              "(set its Reset value, then Simulate > Reset Simulation)",
+                              "FP: 1 = floating-point program (POLL is then ignored)",
+                              "(set the Reset value, then Simulate > Reset Simulation)",
                               "MICRO: 0 = hardwired control, 1 = microprogrammed",
                               "(control ROM; it may be poked while running)"]):
-        c.text(590, 305 + 17 * k, line, font="SansSerif plain 12")
+        c.text(590, 350 + 17 * k, line, font="SansSerif plain 12")
     c.sub(b["CPU"], {"CLK": "CLK", "ROMD": "ROMD", "KEY": "KEY", "KSTB": "KSTB", "PC": "PC",
                      "UCODE": "MICRO",
-                     **{f"P{i}": f"P{i}" for i in range(7)}, "BUSY": "BUSY",
-                     "HALTED": "HALTED", "SLEEP": "SLEEP", "IE": "IE"}, pos=(900, 150))
+                     **{f"P{i}": f"P{i}" for i in range(NPORTS)}, "FA": "FA", "FB": "FB",
+                     "BUSY": "BUSY", "HALTED": "HALTED", "SLEEP": "SLEEP", "IE": "IE"},
+          pos=(900, 150))
     c.text(835, 125, "CPU", font=bold(16))
     # ---- program ROMs
-    c.text(740, 520, "PROGRAM ROMs  1024 x 16", font=bold(14))
-    c.add("Bit Extender", {"in": "PC", "out": "ROMA"}, pos=(560, 620), in_width=8,
+    c.text(740, 560, "PROGRAM ROMs  1024 x 16", font=bold(14))
+    c.add("Bit Extender", {"in": "PC", "out": "ROMA"}, pos=(560, 660), in_width=8,
           out_width=10, type="zero")
-    c.add("ROM", {"A": "ROMA", "D": "ROMI"}, pos=(620, 560), addrWidth=10, dataWidth=16,
+    c.add("ROM", {"A": "ROMA", "D": "ROMI"}, pos=(620, 600), addrWidth=10, dataWidth=16,
           label="ROM_INT", contents=rom_contents(roms["int"], 10, 16))
-    c.add("ROM", {"A": "ROMA", "D": "ROMP"}, pos=(620, 830), addrWidth=10, dataWidth=16,
+    c.add("ROM", {"A": "ROMA", "D": "ROMP"}, pos=(620, 870), addrWidth=10, dataWidth=16,
           label="ROM_POLL", contents=rom_contents(roms["poll"], 10, 16))
-    c.add("Multiplexer", {"in0": "ROMI", "in1": "ROMP", "sel": "POLL", "out": "ROMD"},
-          pos=(1080, 760), select=1, width=16, label="PROGSEL")
-    # ---- displays
+    c.add("ROM", {"A": "ROMA", "D": "ROMF"}, pos=(620, 1140), addrWidth=10, dataWidth=16,
+          label="ROM_FP", contents=rom_contents(roms["fp"], 10, 16))
+    c.merge("PROGS", ["POLL", "FP"], pos=(1100, 960))
+    c.add("Multiplexer", {"in0": "ROMI", "in1": "ROMP", "in2": "ROMF", "in3": "ROMF",
+                          "sel": "PROGS", "out": "ROMD"}, pos=(1200, 820), select=2, width=16,
+          label="PROGSEL")
+    # ---- displays: five result digits (ports 8 7 0 1 2) with leading-zero blanking and a
+    # decimal point (port 9), three remainder digits (ports 6 3 4) under the last three
     X0 = 1250
     digits = []
-    c.text(X0 + 450, 90, "RESULT", font=bold(18))
-    for i, port in enumerate(("P0", "P1", "P2")):
-        digits.append(place_digit(c, b["SEG7DEC"], port, X0 + 140 + 300 * i, 170,
-                                  f"RES{2 - i}"))
-    c.text(X0 + 450, 390, "REMAINDER", font=bold(18))
+    c.text(X0 + 840, 90, "RESULT", font=bold(18))
+    c.sub(b["LZBLANK"], {**{f"V{j}": f"P{p}" for j, p in zip(range(4, -1, -1), RESULT_PORTS)},
+                         "DPC": "P9", **{f"Q{j}": f"RV{j}" for j in range(5)},
+                         **{f"DP{j}": f"DP{j}" for j in range(5)}}, pos=(X0 + 270, 760))
+    c.text(X0 + 310, 735, "leading-zero blanking, decimal point", font="SansSerif plain 12")
+    for i in range(5):
+        digits.append(place_digit(c, b["SEG7DEC"], f"RV{4 - i}", X0 + 140 + 300 * i, 170,
+                                  f"RES{4 - i}", dp=f"DP{4 - i}"))
+    c.text(X0 + 1140, 390, "REMAINDER", font=bold(18))
     for i, port in enumerate(("P6", "P3", "P4")):
-        digits.append(place_digit(c, b["SEG7DEC"], port, X0 + 140 + 300 * i, 470,
+        digits.append(place_digit(c, b["SEG7DEC"], port, X0 + 140 + 300 * (i + 2), 470,
                                   f"REM{2 - i}"))
     # ---- status lamps, BUSY counter, PC
-    SX = 2250
+    SX = 3000
     c.text(SX + 300, 120, "STATUS", font=bold(16))
     c.split("P5", [(f"ST{i}", 1) for i in range(5)] + [(None, 3)], pos=(SX, 170))
     for i, (name, sym, word) in enumerate([("MINUS", "-", "minus"), ("ERROR", "E", "error"),
@@ -703,6 +760,13 @@ def MAIN(b, roms):
               labelvisible="false")
         c.text(SX + 200, 905 + 40 * i, {"IE": "interrupts enabled", "SLEEP": "WAIT (asleep)",
                                          "HALTED": "halted"}[net], font="SansSerif plain 12")
+    # ---- FPU registers (IEEE half precision, hex)
+    for r, (reg, y) in enumerate((("FA", 1100), ("FB", 1400))):
+        c.text(SX + 335, y - 30, f"FPU register {reg} (hex)", font=bold(14))
+        c.split(reg, [(f"{reg}Z{i}", 4) for i in range(4)], pos=(SX, y))
+        for i in range(4):
+            c.add("Hex Digit Display", {"d": f"{reg}Z{3 - i}", "dp": 0},
+                  pos=(SX + 260 + 50 * i, y + 110), label=f"{reg}{3 - i}", labelvisible="false")
     return c, digits
 
 
@@ -714,7 +778,7 @@ def TESTBENCH(b):
     c.add("Counter", {"D": 0, "CLK": "CLK", "CLR": 0, "LD": 0, "UD": 1, "EN": 1, "Q": "CYC"},
           col=1, width=16, max="0xffff", label="CYCLES")
     c.add("ROM", {"A": "CYC", "D": "KEYW"}, col=2, addrWidth=16, dataWidth=8, label="KEYS")
-    c.split("KEYW", [("KEY", 4), ("KSTB", 1), (None, 3)], col=3)
+    c.split("KEYW", [("KEY", 5), ("KSTB", 1), (None, 2)], col=3)
     c.add("Bit Extender", {"in": "PC", "out": "ROMA"}, col=3, in_width=8, out_width=10,
           type="zero")
     c.add("ROM", {"A": "ROMA", "D": "ROMD"}, col=4, addrWidth=10, dataWidth=16, label="PROG")
@@ -753,6 +817,25 @@ def build_all():
     b["BREC"] = BREC()
     b["PPROW"] = PPROW()
     b["BOOTH8"] = BOOTH8(b["BREC"], b["PPROW"], b["ADD16"])
+    # floating-point unit (tools/gen_fpu.py)
+    b["ADD24"] = gen_fpu.ADDN(b["CLA4"], 24, "ADD24")
+    b["AS16"] = gen_fpu.ADDSUB(b["CLA4"], 16, "AS16")
+    b["AS12"] = gen_fpu.ADDSUB(b["CLA4"], 12, "AS12")
+    b["CMP16"] = gen_fpu.CMP16(b["CMP4"])
+    b["PPROW11"] = PPROW(11, "PPROW11")
+    b["BOOTH11"] = gen_fpu.BOOTH11(b["BREC"], b["PPROW11"], b["ADD24"])
+    b["DIVROW"] = gen_fpu.DIVROW(b["AS12"])
+    b["FROUND"] = gen_fpu.FROUND()
+    b["FADDSUB"] = gen_fpu.FADDSUB(b)
+    b["FMUL"] = gen_fpu.FMUL(b)
+    b["FDIV"] = gen_fpu.FDIV(b)
+    b["FCMP"] = gen_fpu.FCMP(b)
+    b["ITOF"] = gen_fpu.ITOF(b)
+    b["FTOI"] = gen_fpu.FTOI(b)
+    b["ADD3"] = gen_fpu.ADD3()
+    b["BCD5"] = gen_fpu.BCD5(b["ADD3"])
+    b["FPU"] = gen_fpu.FPU(b)
+    b["LZBLANK"] = gen_fpu.LZBLANK()
     b["SPCOUNTER"] = SPCOUNTER()
     b["KEYLATCH"] = KEYLATCH()
     b["REGFILE"] = REGFILE()
@@ -763,7 +846,7 @@ def build_all():
     b["CPU"] = CPU(b)
     b["KEYPAD"] = KEYPAD()
     roms = {k: asm.assemble_file(os.path.join(ROOT, "programs", f"calc_{k}.asm")).image(1024)
-            for k in ("int", "poll")}
+            for k in ("int", "poll", "fp")}
     main, digits = MAIN(b, roms)
     b["main"] = main
     b["TESTBENCH"] = TESTBENCH(b)
@@ -773,6 +856,8 @@ def build_all():
 
 ORDER = ["main", "CPU", "CONTROL", "MCONTROL", "REGFILE", "ALU", "CLA8", "CLA4", "ADD16", "BOOTH8", "BREC",
          "PPROW", "CMP8", "CMP4", "SEG7DEC", "SPCOUNTER", "KEYLATCH", "IOPORTS", "KEYPAD",
+         "FPU", "FADDSUB", "FMUL", "FDIV", "FCMP", "FROUND", "ITOF", "FTOI", "BCD5", "ADD3",
+         "BOOTH11", "PPROW11", "DIVROW", "ADD24", "AS16", "AS12", "CMP16", "LZBLANK",
          "TESTBENCH", "TB_SP"]
 
 

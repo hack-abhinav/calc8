@@ -19,7 +19,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import control_ref  # noqa: E402
+import fp16  # noqa: E402
+import gen_fpu  # noqa: E402
 import qm  # noqa: E402
+import sim  # noqa: E402
 
 JAR = os.environ.get("LOGISIM_JAR",
                      "/Applications/Logisim-evolution.app/Contents/app/logisim-evolution-5.1.0-all.jar")
@@ -129,14 +132,23 @@ def vec_brec():
     return "BREC", ["YH", "YM", "YL", "ONE", "TWO", "NEG"], rows
 
 
-def vec_pprow():
+def pprow_rows(n):
     rows = []
-    for x in range(256):
+    mask = (1 << (n + 2)) - 1
+    for x in range(1 << n):
         for one, two, neg in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1)):
             mag = x if one else (2 * x if two else 0)
-            v = (mag ^ (0x3FF if neg else 0)) & 0x3FF
+            v = (mag ^ (mask if neg else 0)) & mask
             rows.append([h(x), b1(one), b1(two), b1(neg), h(v)])
-    return "PPROW", ["X", "ONE", "TWO", "NEG", "V"], rows
+    return rows
+
+
+def vec_pprow():
+    return "PPROW", ["X", "ONE", "TWO", "NEG", "V"], pprow_rows(8)
+
+
+def vec_pprow11():
+    return "PPROW11", ["X", "ONE", "TWO", "NEG", "V"], pprow_rows(11)
 
 
 def vec_booth8():
@@ -216,37 +228,269 @@ def vec_mcontrol():
 
 
 def vec_keypad():
+    n = 17                     # keys 0..15 and 16 = '.'
     rows = []
-    for k in range(16):
-        bits = ["0"] * 16
+    for k in range(n):
+        bits = ["0"] * n
         bits[k] = "1"
         rows.append(bits + [h(k), "1"])
-    rows.append(["0"] * 16 + ["x", "0"])
+    rows.append(["0"] * n + ["x", "0"])
     # two keys at once: the higher code wins (priority encoder)
-    bits = ["0"] * 16
-    bits[3] = bits[9] = "1"
-    rows.append(bits + [h(9), "1"])
-    return "KEYPAD", [f"K{i}" for i in range(16)] + ["KEY", "KSTB"], rows
+    for a, b in ((3, 9), (0, 16), (15, 16)):
+        bits = ["0"] * n
+        bits[a] = bits[b] = "1"
+        rows.append(bits + [h(b), "1"])
+    return "KEYPAD", [f"K{i}" for i in range(n)] + ["KEY", "KSTB"], rows
 
 
-BLOCKS = [vec_cla4, vec_cla8, vec_add16, vec_cmp4, vec_cmp8, vec_seg7, vec_brec, vec_pprow,
-          vec_booth8, vec_alu, vec_control, vec_mcontrol, vec_keypad]
+# ------------------------------------------------------------------------- FPU blocks
+HALF_EDGE = [0x0000, 0x8000, 0x0001, 0x03FF, 0x8200, 0x0400, 0x8400, 0x0401, 0x07FF, 0x0800,
+             0x3BFF, 0x3C00, 0xBC00, 0x3C01, 0x3555, 0x3800, 0x4000, 0x4200, 0x4900, 0xC900,
+             0x5640, 0x63D0, 0x70E2, 0x7800, 0x7BFE, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00,
+             0x7C01, 0xFFFF, 0x2E66, 0x3266, 0x34CC, 0x1400, 0x0C00, 0x6800, 0x6BFF, 0x5BFF]
+
+
+def half_pairs(n, seed):
+    """Edge pairs, random pairs, and pairs close in value (cancellation, near ties)."""
+    rnd = random.Random(seed)
+    pairs = [(a, b) for a in HALF_EDGE for b in HALF_EDGE]
+    pairs += [(rnd.randrange(65536), rnd.randrange(65536)) for _ in range(n)]
+    for _ in range(n // 2):
+        a = rnd.randrange(65536)
+        pairs.append((a, a ^ rnd.randrange(1 << rnd.randrange(1, 12)) ^ rnd.randrange(2) << 15))
+    for _ in range(n // 4):                # results near 1 (exponents 10..20)
+        pairs.append((rnd.randrange(10, 21) << 10 | rnd.randrange(1024) | rnd.randrange(2) << 15,
+                      rnd.randrange(10, 21) << 10 | rnd.randrange(1024) | rnd.randrange(2) << 15))
+    return pairs
+
+
+def vec_add24():
+    rnd = random.Random(24)
+    m = (1 << 24) - 1
+    pairs = [(0, 0), (m, 1), (m, m), (0x800000, 0x800000), (0x0FFFFF, 1), (0x00FFFF, 0x000001)]
+    pairs += [(rnd.randrange(1 << 24), rnd.randrange(1 << 24)) for _ in range(6000)]
+    return "ADD24", ["A", "B", "S"], [[h(a), h(b), h((a + b) & m)] for a, b in pairs]
+
+
+def addsub_rows(n, seed):
+    rnd = random.Random(seed)
+    m = (1 << n) - 1
+    vals = [0, 1, m, m - 1, 1 << (n - 1), (1 << (n - 1)) - 1]
+    pairs = [(a, b) for a in vals for b in vals] + [(rnd.randrange(m + 1), rnd.randrange(m + 1))
+                                                    for _ in range(5000)]
+    rows = []
+    for a, b in pairs:
+        rows.append([h(a), h(b), "0", h((a + b) & m), b1(a + b > m)])
+        rows.append([h(a), h(b), "1", h((a - b) & m), b1(a >= b)])
+    return rows
+
+
+def vec_as16():
+    return "AS16", ["A", "B", "SUB", "S", "COUT"], addsub_rows(16, 16)
+
+
+def vec_as12():
+    return "AS12", ["A", "B", "SUB", "S", "COUT"], addsub_rows(12, 12)
+
+
+def vec_cmp16():
+    rnd = random.Random(17)
+    pairs = [(a, b) for a in (0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x00FF, 0x0F00)
+             for b in (0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x00FF, 0x0F00)]
+    for _ in range(6000):
+        a = rnd.randrange(65536)
+        pairs.append((a, rnd.choice([a, a ^ (1 << rnd.randrange(16)), rnd.randrange(65536)])))
+    rows = [[h(a), h(b), b1(a > b), b1(a == b), b1(a < b)] for a, b in pairs]
+    return "CMP16", ["A", "B", "GT", "EQ", "LT"], rows
+
+
+def vec_booth11():
+    rnd = random.Random(11)
+    edge = [0, 1, 2, 3, 1023, 1024, 1025, 1365, 1366, 2046, 2047]
+    pairs = [(x, y) for x in edge for y in edge]
+    pairs += [(rnd.randrange(2048), rnd.randrange(2048)) for _ in range(12000)]
+    pairs += [(x, 2047) for x in range(2048)]
+    return "BOOTH11", ["X", "Y", "P"], [[h(x), h(y), h(x * y)] for x, y in pairs]
+
+
+def vec_divrow():
+    rnd = random.Random(14)
+    rows = []
+    for _ in range(10000):
+        d = rnd.randrange(1024, 2048)                 # divisor: a significand (leading 1)
+        r = rnd.randrange(2 * d)                      # partial remainder < 2 D
+        rows.append((r, d))
+    rows += [(0, 1024), (1024, 1024), (1023, 1024), (2047, 2047), (4094, 2047), (2046, 1024)]
+    out = []
+    for r, d in rows:
+        q = int(r >= d)
+        out.append([h(r), h(d), b1(q), h((r - d if q else r) & 0x7FF)])
+    return "DIVROW", ["R", "D", "Q", "RO"], out
+
+
+def vec_fround():
+    rnd = random.Random(15)
+    rows = []
+    cases = []
+    for _ in range(12000):
+        e = rnd.choice([rnd.randrange(256), rnd.randrange(-20, 50) & 0xFF,
+                        rnd.choice([0, 1, 30, 31, 32, 0xFF, 0x80, 0x7F])])
+        m = rnd.choice([rnd.randrange(1024, 2048), 2047, 1024, rnd.randrange(2048)])
+        flags = rnd.randrange(8) if rnd.random() < 0.1 else 0
+        cases.append((rnd.randrange(2), e, m, rnd.randrange(2), rnd.randrange(2),
+                      rnd.randrange(2), flags & 1, flags >> 1 & 1, flags >> 2 & 1))
+    for s_, e, m, g, r, st, zr, nan, inf in cases:
+        y, exc = fp16.hw_round(s_, fp16.signed8(e), m, g, r, st, zr, nan, inf)
+        rows.append([b1(s_), h(e), h(m), b1(g), b1(r), b1(st), b1(zr), b1(nan), b1(inf),
+                     h(y), b1(exc)])
+    return "FROUND", ["S", "E", "M", "G", "R", "ST", "ZR", "NAN", "INF", "Y", "EXC"], rows
+
+
+def vec_faddsub():
+    rows = []
+    for a, b in half_pairs(12000, 21):
+        for sub in (0, 1):
+            y, exc = fp16.add(a, b, sub)
+            rows.append([h(a), h(b), b1(sub), h(y), b1(exc)])
+    return "FADDSUB", ["A", "B", "SUB", "Y", "EXC"], rows
+
+
+def vec_fmul():
+    rows = [[h(a), h(b)] + [h(v) for v in fp16.mul(a, b)] for a, b in half_pairs(16000, 22)]
+    return "FMUL", ["A", "B", "Y", "EXC"], rows
+
+
+def vec_fdiv():
+    # the 14-row array divider is the slowest block to simulate (about 20 ms per vector);
+    # a one-off run with half_pairs(16000, 23) (29600 vectors) also passed
+    rows = [[h(a), h(b)] + [h(v) for v in fp16.div(a, b)] for a, b in half_pairs(5000, 23)]
+    return "FDIV", ["A", "B", "Y", "EXC"], rows
+
+
+def vec_fcmp():
+    rows = []
+    for a, b in half_pairs(12000, 25) + [(a, a) for a in range(0, 65536, 97)]:
+        eq, lt, gt = fp16.cmp(a, b)
+        rows.append([h(a), h(b), b1(gt), b1(eq), b1(lt)])
+    return "FCMP", ["A", "B", "GT", "EQ", "LT"], rows
+
+
+def vec_itof():
+    return "ITOF", ["N", "Y"], [[h(n), h(fp16.itof(n))] for n in range(256)]
+
+
+def vec_ftoi():
+    """Every half with k = 0..4 (the display scales), a sample with k = 5..7."""
+    rnd = random.Random(26)
+    rows = [[h(a), h(k), h(fp16.to_dec(a, k))] for k in range(5) for a in range(65536)]
+    rows += [[h(a), h(k), h(fp16.to_dec(a, k))] for k in (5, 6, 7)
+             for a in (rnd.randrange(65536) for _ in range(2000))]
+    return "FTOI", ["A", "K", "N"], rows
+
+
+def vec_add3():
+    rows = [[h(d), h(gen_fpu.ADD3_TABLE[d])] for d in range(10)]
+    rows += [[h(d), "x"] for d in range(10, 16)]          # never reached: don't care
+    return "ADD3", ["D", "Q"], rows
+
+
+def vec_bcd5():
+    rows = [[h(n)] + [h(d) for d in fp16.digits(n)] for n in range(65536)]
+    return "BCD5", ["N", "D0", "D1", "D2", "D3", "D4"], rows
+
+
+def vec_lzblank():
+    """Leading-zero blanking: expected digits from sim.result_digits (the display model)."""
+    rnd = random.Random(27)
+    rows = []
+    pool = [0x00, 0x01, 0x05, 0x09, 0x80, 0x87, 0x10, 0x20, 0x40]
+    for _ in range(6000):
+        vals = [rnd.choice(pool + [rnd.randrange(256)]) for _ in range(5)]     # V4..V0
+        dpc = rnd.choice([0, rnd.randrange(16), 8 | rnd.randrange(8), rnd.randrange(256)])
+        ports = [0] * 10
+        for p, v in zip(sim.RESULT_PORTS, vals):
+            ports[p] = v
+        ports[sim.DP_PORT] = dpc
+        shown = sim.result_digits(ports)
+        q = [v | (0x80 if ch == " " else 0) for v, (ch, dp) in zip(vals, shown)]
+        rows.append([h(v) for v in vals] + [h(dpc)] + [h(v) for v in q] +
+                    [b1(dp) for _, dp in shown])
+    hdr = ([f"V{j}" for j in range(4, -1, -1)] + ["DPC"] + [f"Q{j}" for j in range(4, -1, -1)] +
+           [f"DP{j}" for j in range(4, -1, -1)])
+    return "LZBLANK", hdr, rows
+
+
+def vec_fpu():
+    """The FPU with its registers, clocked by the vector rows (CLK 0 then 1 for each
+    instruction): FLD writes, FOP operations, FRD reads, checked against fp16.fop / frd."""
+    rnd = random.Random(28)
+    fa = fb = 0
+    rows = []
+    hdr = ["D", "SEL", "FLDW", "FOPW", "CLK", "FA", "FB", "FRB", "ZF", "CF", "GF"]
+    for step in range(4000):
+        r = rnd.random()
+        d, sel, fldw, fopw = 0, rnd.randrange(8), 0, 0
+        if r < 0.45:
+            fldw, sel = 1, rnd.randrange(4)
+            d = rnd.choice([rnd.randrange(256), rnd.choice(HALF_EDGE) >> 8 * (sel & 1) & 0xFF])
+        elif r < 0.85:
+            fopw = 1
+        d = d if fldw else rnd.randrange(256)          # D is ignored unless FLDW
+        flags = ["x", "x", "x"]
+        nfa, nfb = fa, fb
+        if fopw:
+            nfa, nfb, z, c, g = fp16.fop(sel, fa, fb)
+            flags = [b1(z), b1(c), b1(g)]
+        elif fldw:
+            v = [fa & 0xFF, fa >> 8, fb & 0xFF, fb >> 8]
+            v[sel] = d
+            nfa, nfb = v[0] | v[1] << 8, v[2] | v[3] << 8
+        rows.append([h(d), h(sel), b1(fldw), b1(fopw), "0", h(fa), h(fb),
+                     h(fp16.frd(sel, fa, fb))] + flags)
+        fa, fb = nfa, nfb
+        rows.append([h(d), h(sel), b1(fldw), b1(fopw), "1", h(fa), h(fb),
+                     h(fp16.frd(sel, fa, fb)), "x", "x", "x"])
+    return "FPU", hdr, rows
+
+
+BLOCKS = [("CLA4", vec_cla4), ("CLA8", vec_cla8), ("ADD16", vec_add16), ("CMP4", vec_cmp4),
+          ("CMP8", vec_cmp8), ("SEG7DEC", vec_seg7), ("BREC", vec_brec), ("PPROW", vec_pprow),
+          ("BOOTH8", vec_booth8), ("ALU", vec_alu), ("CONTROL", vec_control),
+          ("MCONTROL", vec_mcontrol), ("KEYPAD", vec_keypad),
+          ("ADD24", vec_add24), ("AS16", vec_as16), ("AS12", vec_as12), ("CMP16", vec_cmp16),
+          ("PPROW11", vec_pprow11), ("BOOTH11", vec_booth11), ("DIVROW", vec_divrow),
+          ("FROUND", vec_fround), ("FADDSUB", vec_faddsub), ("FMUL", vec_fmul),
+          ("FDIV", vec_fdiv), ("FCMP", vec_fcmp), ("ITOF", vec_itof), ("FTOI", vec_ftoi),
+          ("ADD3", vec_add3), ("BCD5", vec_bcd5), ("LZBLANK", vec_lzblank), ("FPU", vec_fpu)]
+WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))
 
 
 def run_blocks(only=None):
-    ok = True
-    for fn in BLOCKS:
-        name, header, rows = fn()
-        if only and name not in only:
-            continue
-        path = write_vectors(name, header, rows)
+    """Writes each block's vectors, then runs the harness on them; up to WORKERS Logisim
+    processes run at the same time. Results are printed in BLOCKS order."""
+    import concurrent.futures as cf
+
+    def run(name, path):
         t = time.time()
         rc, out = harness(["vec", CIRC, name, path])
-        last = out.strip().splitlines()[-1] if out.strip() else "(no output)"
-        print(f"{last:<60} {time.time() - t:6.1f}s")
-        if rc != 0:
-            ok = False
-            print("\n".join(out.strip().splitlines()[:12]))
+        return rc, out, time.time() - t
+
+    jobs = []
+    with cf.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for name, fn in BLOCKS:
+            if only and name not in only:
+                continue
+            bname, header, rows = fn()
+            assert bname == name, (bname, name)
+            jobs.append((name, ex.submit(run, name, write_vectors(name, header, rows))))
+        ok = True
+        for name, job in jobs:
+            rc, out, dt = job.result()
+            last = out.strip().splitlines()[-1] if out.strip() else "(no output)"
+            print(f"{last:<60} {dt:6.1f}s", flush=True)
+            if rc != 0:
+                ok = False
+                print("\n".join(out.strip().splitlines()[:12]))
     return ok
 
 

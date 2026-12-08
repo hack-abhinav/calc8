@@ -39,6 +39,7 @@ handle: LDI R1, #10
         LDI R1, #K_EQ
         CMP R0, R1
         BEQ equals
+        BGT hret             ; '.' (key code 16) is not used in integer mode
         LDI R1, #2           ; operator key + - x /
         CMP R7, R1
         BEQ hret             ; ignored while a result is shown

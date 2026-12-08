@@ -11,6 +11,7 @@ One clock cycle = one instruction slot:
 
 Usage:
   python3 tools/sim.py rom/calc_int.txt --keys "1 2 * 9 =" [--trace] [--cycles N]
+  python3 tools/sim.py rom/calc_fp.txt --keys "2 . 5 + 1 . 2 5 ="
 """
 import argparse
 import os
@@ -18,16 +19,23 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asm import load_rom_image  # noqa: E402
+import fp16  # noqa: E402
 
 INT_WORD = 0xE7F0
-NPORTS = 7  # ports 0..6 (port 6 = remainder hundreds, an addition to the spec)
+# ports 0..9: 0..2 result hundreds/tens/ones, 3..4 remainder tens/ones, 5 status lamps,
+# 6 remainder hundreds, 7..8 result thousands/ten-thousands, 9 decimal point (bit 3 = on,
+# bits 2..0 = the digit it follows). Ports 6..9 are additions to the spec.
+NPORTS = 10
+RESULT_PORTS = (8, 7, 0, 1, 2)   # result digits, most significant first (positions 4..0)
+DP_PORT = 9
 
 KEYNAMES = {str(i): i for i in range(10)}
 KEYNAMES.update({"+": 0xA, "-": 0xB, "*": 0xC, "x": 0xC, "/": 0xD, "=": 0xE, "C": 0xF,
-                 "A": 0xA, "B": 0xB, "D": 0xD, "E": 0xE, "F": 0xF})
+                 "A": 0xA, "B": 0xB, "D": 0xD, "E": 0xE, "F": 0xF, ".": 0x10})
 
-TRACE_COLUMNS = ["PC", "IR", "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "FZ", "FC", "FG",
-                 "SP", "IE", "SLEEP", "KR", "P0", "P1", "P2", "P3", "P4", "P5", "P6", "BUSY", "HALTED"]
+TRACE_COLUMNS = (["PC", "IR", "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "FZ", "FC", "FG",
+                  "SP", "IE", "SLEEP", "KR"] + [f"P{i}" for i in range(NPORTS)] +
+                 ["BUSY", "HALTED", "FA", "FB"])
 
 
 class CPU:
@@ -44,6 +52,8 @@ class CPU:
         self.kr = 0
         self.keycode = 0
         self.ports = [0] * NPORTS
+        self.fa = 0      # FPU registers (IEEE half precision)
+        self.fb = 0
         self.busy = 0
         self.ir = 0
         self.stall = 0
@@ -65,7 +75,7 @@ class CPU:
             self.ir = self.rom[self.pc & 0xFF]
         # high phase: key press from the keypad / key script
         if key is not None:
-            self.keycode = key & 0xF
+            self.keycode = key & 0x1F
             self.kr = 1
         # falling edge: execute
         if not self.stall:
@@ -134,9 +144,25 @@ class CPU:
                 R[d] = self.keycode
                 self.kr = 0
             elif n1 == 0x1:  # OUT p, Rs
-                self.ports[n0 & 7] = R[d] if (n0 & 7) < NPORTS else 0
+                if n0 < NPORTS:
+                    self.ports[n0] = R[d]
             elif n1 == 0x2:  # STAT Rd
                 R[d] = self.kr
+            elif n1 == 0x3:  # FLD x, Rs: x = 0 FA.lo, 1 FA.hi, 2 FB.lo, 3 FB.hi
+                x = n0 & 3
+                v = R[d]
+                if x == 0:
+                    self.fa = (self.fa & 0xFF00) | v
+                elif x == 1:
+                    self.fa = (self.fa & 0x00FF) | v << 8
+                elif x == 2:
+                    self.fb = (self.fb & 0xFF00) | v
+                else:
+                    self.fb = (self.fb & 0x00FF) | v << 8
+            elif n1 == 0x4:  # FRD Rd, x
+                R[d] = fp16.frd(n0 & 7, self.fa, self.fb)
+            elif n1 == 0x5:  # FOP op
+                self.fa, self.fb, self.Z, self.C, self.G = fp16.fop(n0 & 7, self.fa, self.fb)
             elif n1 == 0xF:
                 if n0 & 1:  # HALT
                     self.halted = 1
@@ -184,11 +210,12 @@ class CPU:
     # ------------------------------------------------------------------ observation
     def trace_values(self):
         v = [self.pc, self.ir] + self.R + [self.Z, self.C, self.G, self.sp, self.ie, self.sleep,
-                                           self.kr] + self.ports + [self.busy, self.halted]
+                                           self.kr] + self.ports + [self.busy, self.halted,
+                                                                    self.fa, self.fb]
         return v
 
     def trace_line(self):
-        widths = [2, 4] + [2] * 8 + [1, 1, 1, 2, 1, 1, 1] + [2] * NPORTS + [4, 1]
+        widths = [2, 4] + [2] * 8 + [1, 1, 1, 2, 1, 1, 1] + [2] * NPORTS + [4, 1, 4, 4]
         vals = self.trace_values()
         return f"{self.cycle} " + " ".join(f"{x:0{w}x}" for x, w in zip(vals, widths))
 
@@ -215,11 +242,11 @@ def schedule(keys, first=20, spacing=400):
 def key_rom_image(sched, depth=1 << 16):
     """Logisim image for the testbench key-script ROM (16-bit address, 8-bit data).
     The testbench cycle counter increments on every rising edge, so during cycle n the
-    ROM address is n+1. Data bit 4 = key strobe, bits 3..0 = key code."""
+    ROM address is n+1. Data bit 5 = key strobe, bits 4..0 = key code."""
     top = max(sched) + 3 if sched else 2
     mem = [0] * top
     for cyc, k in sched.items():
-        mem[cyc + 1] = 0x10 | k
+        mem[cyc + 1] = 0x20 | k
     lines = ["v2.0 raw"]
     for i in range(0, len(mem), 16):
         lines.append(" ".join(f"{w:02x}" for w in mem[i:i + 16]))
@@ -237,14 +264,35 @@ def run(rom, sched, cycles, trace=None):
     return cpu
 
 
+def digit_char(v):
+    if v & 0x80:
+        return " "
+    return str(v & 0xF) if (v & 0xF) < 10 else "?"
+
+
+def result_digits(ports):
+    """The five result digits as the main circuit shows them, most significant first:
+    a list of (char, decimal point lit). Port value bit 7 blanks a digit. The display also
+    blanks leading zeros by itself (ripple blanking, like a 7447): a zero digit is blanked
+    while every digit to its left is blanked, except the digit with the decimal point and
+    the last digit. Port 9: bit 3 lights a decimal point, bits 2..0 say after which digit."""
+    dpc = ports[DP_PORT]
+    dp_pos = dpc & 7 if dpc & 8 else None
+    out = []
+    ripple = True
+    for pos, p in zip(range(4, -1, -1), RESULT_PORTS):
+        v = ports[p]
+        dp = pos == dp_pos
+        ripple = ripple and (v & 0xF) == 0 and not dp and pos > 0
+        out.append((" " if ripple else digit_char(v), dp))
+    return out
+
+
 def display_string(cpu):
-    """What the 7-segment displays show: result (3 digits), remainder (3 digits), lamps."""
-    def digit(v):
-        if v & 0x80:
-            return " "
-        return str(v & 0xF) if (v & 0xF) < 10 else "?"
-    res = "".join(digit(cpu.ports[p]) for p in (0, 1, 2))
-    rem = "".join(digit(cpu.ports[p]) for p in (6, 3, 4))
+    """What the displays show: result (5 digits, '.' after a digit whose decimal point is
+    lit), remainder (3 digits), lamps."""
+    res = "".join(ch + ("." if dp else "") for ch, dp in result_digits(cpu.ports))
+    rem = "".join(digit_char(cpu.ports[p]) for p in (6, 3, 4))
     st = cpu.ports[5]
     lamps = [name for bit, name in enumerate(["-", "E", "<", "=", ">"]) if st >> bit & 1]
     return res, rem, lamps

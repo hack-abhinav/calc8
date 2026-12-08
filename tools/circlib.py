@@ -60,7 +60,6 @@ FIXED_PORTS = {
     "Pin": {"p": 0},
     "7-Segment Display": {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "f": 5, "g": 6, "dp": 7},
     "Hex Digit Display": {"d": 0, "dp": 1},
-    "Priority Encoder": dict({f"in{i}": i for i in range(16)}, out=16, ein=17, eout=18, gs=19),
 }
 GATE_KIND = {"AND": "AND Gate", "OR": "OR Gate", "XOR": "XOR Gate", "NAND": "NAND Gate",
              "NOR": "NOR Gate", "XNOR": "XNOR Gate", "NOT": "NOT Gate", "BUF": "Buffer"}
@@ -204,6 +203,11 @@ class Comp:
             if name == "out":
                 return n + 1
             return int(name[2:])
+        if k == "Priority Encoder":
+            # inputs 0..n-1, then out, enable in, enable out, group select
+            n = 1 << int(self.attrs.get("select", "3"))
+            extra = {"out": 0, "ein": 1, "eout": 2, "gs": 3}
+            return n + extra[name] if name in extra else int(name[2:])
         if k == "Decoder":
             n = 1 << int(self.attrs.get("select", "1"))
             return {"sel": n, "en": n + 1}[name] if name in ("sel", "en") else int(name[1:])

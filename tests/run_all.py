@@ -25,7 +25,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PROGRAMS = ["calc_int", "calc_poll", "calc_phase1"]
+PROGRAMS = ["calc_int", "calc_poll", "calc_phase1", "calc_fp"]
 
 
 def step(title, cmd):

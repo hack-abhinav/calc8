@@ -8,11 +8,12 @@ subcircuit against it for every 16-bit instruction word.
     python3 tools/control_ref.py micro  prints the microcode of the microprogrammed unit
 """
 SIGNALS = ["RW", "WSEL", "RSA", "RSB", "WB", "FW", "MW", "MADDR", "MDATA", "SPEN", "SPPUSH",
-           "PCSEL", "SETIE", "CLRIE", "SETSLEEP", "CLRSLEEP", "SETHALT", "INOP", "OUTW"]
+           "PCSEL", "SETIE", "CLRIE", "SETSLEEP", "CLRSLEEP", "SETHALT", "INOP", "OUTW",
+           "FLDW", "FOPW"]
 WIDTH = {"WSEL": 3, "RSA": 3, "RSB": 3, "WB": 3, "MADDR": 2, "MDATA": 2, "PCSEL": 2}
 
 # encodings of the multi-bit selects
-WB_NAMES = {0: "ALU", 1: "imm8", 2: "RAM", 3: "key", 4: "status"}
+WB_NAMES = {0: "ALU", 1: "imm8", 2: "RAM", 3: "key", 4: "status", 5: "FPU"}
 MADDR_NAMES = {0: "imm8", 1: "SP", 2: "SP+1"}
 MDATA_NAMES = {0: "Rs", 1: "PC+1", 2: "PC"}
 PCSEL_NAMES = {0: "PC+1", 1: "imm8", 2: "RAM"}
@@ -65,6 +66,12 @@ def control(ir, fz=0, fc=0, fg=0):
             s.update(OUTW=1, RSA=d)
         elif n1 == 0x2:                 # STAT
             s.update(RW=1, WB=4)
+        elif n1 == 0x3:                 # FLD x, Rs: FPU byte <- Rs
+            s.update(FLDW=1, RSA=d)
+        elif n1 == 0x4:                 # FRD Rd, x: Rd <- FPU byte or digit
+            s.update(RW=1, WB=5)
+        elif n1 == 0x5:                 # FOP: FPU operation, FPU flags
+            s.update(FOPW=1, FW=1)
         elif n1 == 0xF:
             if ir & 1:                  # HALT
                 s.update(SETHALT=1)
@@ -84,8 +91,8 @@ def control(ir, fz=0, fc=0, fg=0):
 UFIELDS = [("RW", 1), ("WSELA", 1), ("RSAD", 1), ("WB", 3), ("FW", 1), ("MW", 1),
            ("MADDR", 2), ("MDATA", 2), ("SPEN", 1), ("SPPUSH", 1), ("PCSEL", 2), ("BR", 1),
            ("SETIE", 1), ("CLRIE", 1), ("SETSLEEP", 1), ("CLRSLEEP", 1), ("SETHALT", 1),
-           ("INOP", 1), ("OUTW", 1)]
-UWIDTH = sum(w for _, w in UFIELDS)       # 24 bits
+           ("INOP", 1), ("OUTW", 1), ("FLDW", 1), ("FOPW", 1)]
+UWIDTH = sum(w for _, w in UFIELDS)       # 26 bits
 UADDR_BITS = 9
 
 
@@ -157,10 +164,11 @@ TABLE_ROWS = [
     ("MUL", 0xA000), ("CMP", 0xB000), ("JMP", 0xC000), ("Bcc taken", None), ("Bcc not taken", None),
     ("CALL", 0xE000), ("RET", 0xE100), ("RETI", 0xE200), ("PUSH", 0xE300), ("POP", 0xE400),
     ("EI", 0xE500), ("DI", 0xE600), ("INT (internal)", 0xE7F0), ("IN", 0xF000), ("OUT", 0xF010),
-    ("STAT", 0xF020), ("WAIT", 0xF0FE), ("HALT", 0xF0FF),
+    ("STAT", 0xF020), ("FLD", 0xF030), ("FRD", 0xF040), ("FOP (FADD...)", 0xF050),
+    ("WAIT", 0xF0FE), ("HALT", 0xF0FF),
 ]
 SHOWN = ["RW", "WB", "WSEL", "RSA", "FW", "MW", "MADDR", "MDATA", "SPEN", "SPPUSH", "PCSEL",
-         "SETIE", "CLRIE", "SETSLEEP", "CLRSLEEP", "SETHALT", "INOP", "OUTW"]
+         "SETIE", "CLRIE", "SETSLEEP", "CLRSLEEP", "SETHALT", "INOP", "OUTW", "FLDW", "FOPW"]
 
 
 def table_markdown():
@@ -184,7 +192,7 @@ def table_markdown():
             elif k == "WSEL":
                 cells.append(("a" if s["WSEL"] == 0 and ir == 0xE400 else "d") if s["RW"] else "-")
             elif k == "RSA":
-                cells.append("d" if (name in ("ST", "OUT")) else "a")
+                cells.append("d" if (name in ("ST", "OUT", "FLD")) else "a")
             else:
                 cells.append(str(v) if v else ".")
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
