@@ -32,11 +32,11 @@ The full click-by-click script for every acceptance demo is **[docs/demo.md](doc
 | Demo | Keys | Shows |
 |---|---|---|
 | multiply | `1 2 x 9 =` | `108` |
-| divide | `1 0 0 / 7 =` | ` 14`, remainder `  2` |
+| divide | `1 0 0 / 7 =` | `14`, remainder `2` |
 | overflow | `2 0 0 + 1 0 0 =` | E lamp |
-| negative | `5 - 9 =` | `  4` and the minus lamp |
+| negative | `5 - 9 =` | `4` and the minus lamp |
 | compare | `3 7 = 5 2 =` (and `4 4 = 4 4 =`, `5 2 = 3 7 =`) | `<` lamp (`=`, `>`) |
-| clear | `C` | `  0` |
+| clear | `C` | `0` |
 | BUSY counter | any | stops while the interrupt build waits; climbs all the time in the polling build |
 
 **FP mode.** Set the FP pin's **Reset value** to `0x1`, choose **Simulate > Reset Simulation**, and select the Poke Tool again. The result shows `0.`.
@@ -77,6 +77,7 @@ tools/
   qm.py                    Quine-McCluskey minimiser (7-segment decoder, comparator K-maps)
   control_ref.py           reference model of the control unit, and the microcode of MCONTROL
   report_tables.py         prints every computed table in the report
+  render_images.py         draws docs/img: every subcircuit, and demos on main (Logisim's renderer)
   harness/LogiHarness.java headless Logisim driver: lint, test vectors, clocked runs, PNG export
 tests/
   run_all.py               runs everything and prints a summary
@@ -103,7 +104,7 @@ python3 tools/sim.py rom/calc_fp.txt --keys "2 2 / 7 ="           # an FP demo: 
 ## Run the tests
 
 ```bash
-python3 tests/run_all.py            # assemble the ROMs, then every test (about 10 minutes)
+python3 tests/run_all.py            # assemble the ROMs, then every test (about 12 minutes)
 python3 tests/run_all.py --regen    # also regenerate calc8.circ first
 ```
 
@@ -115,7 +116,7 @@ The suite covers:
 * The 67 `main` runs again with every key held for 390 cycles, like a slow click: a held key must count once.
 * All 137 integration runs again with the CPU on the microprogrammed control unit, and once more with the control unit switched in the middle of every clock cycle.
 
-Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). The integer acceptance demos, switching the `MICRO` pin while the calculator runs, and ten FP demos were also clicked by hand in the Logisim-evolution 5.1.0 GUI (report §9.5).
+Last result: **ALL TESTS PASS** (see `docs/report.md` §9 for the full summary). Ten FP demos were also clicked by hand in the Logisim-evolution 5.1.0 GUI on the final circuit. The integer acceptance demos, and switching the `MICRO` pin while the calculator runs, were clicked by hand before the FP extension; on the final circuit they are covered by the headless runs of `main` (report §9.5).
 
 Single parts:
 
