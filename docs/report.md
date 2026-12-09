@@ -1095,7 +1095,7 @@ Added for floating point (after the evaluator asked for it):
   * a typed number above 2048 may be rounded: `1 2 3 4 5` shows `12344.`, because 12345 is not a half (the nearest half to 1234 × 10 = 12340 is 12336, and 12336 + 5 = 12341 rounds to 12344);
   * a fifth digit after the point is ignored;
   * results of 65520 or more overflow (E lamp); the largest result is 65504;
-  * flush to zero: there are no subnormal numbers, so anything below 2^−14 (about 0.000061) is 0. A display with 4 digits after the point cannot show such values anyway;
+  * flush to zero: there are no subnormal numbers, so a result below 2^−14 (about 0.000061) becomes 0. A typed number is at least 0.0001, and most results that small would show `0.` anyway, but a result between 0.00005 and 0.000061 shows `0.` where subnormals would give `0.0001` (for example `0 . 0 0 0 1 × 0 . 6 =`);
   * no sign entry, no chaining of results, the same as integer mode;
   * inf and NaN are never shown: an exception lights E and blanks the display.
 * **One-key buffer.** The key latch holds one key. A key pressed while the CPU is still busy is not lost: it waits in the latch, and is read as soon as the CPU asks for the next key. But if two keys are pressed before the CPU reads the first of them, only the second is kept. The longest key action takes 266 clock cycles in integer mode (115 in FP mode, counted in `sim.py` over the FP demos), about 0.5 s at a 1 kHz tick rate (one clock cycle = two ticks), so this needs very fast clicking.
